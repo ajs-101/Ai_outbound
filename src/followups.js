@@ -45,7 +45,8 @@ async function loadSeq(env, email) {
 }
 async function saveSeq(env, seq) {
   seq.updated_at = Date.now();
-  const meta = { s: seq.status, d: seq.due_at || 0, p: seq.pending_since || 0, n: seq.step || 0, r: seq.reminded ? 1 : 0 };
+  const meta = { s: seq.status, d: seq.due_at || 0, p: seq.pending_since || 0, n: seq.step || 0, r: seq.reminded ? 1 : 0,
+    c: String(seq.campaign_name || "").slice(0, 60), x: String(seq.stop_reason || "").slice(0, 80), k: seq.last_check || 0 };
   await env.HANDOFF_KV.put(seqKey(seq.lead_email), JSON.stringify(seq), { metadata: meta, expirationTtl: SEQ_TTL });
 }
 async function logFu(env, event, seq, extra = {}) {
@@ -106,20 +107,33 @@ export async function startSequence(env, deps, rec, lastOurAt, how) {
 
 // The lead wrote (Instantly reply webhook): stop any running sequence.
 export async function stopOnLeadReply(env, deps, leadEmail) {
+  return stopSequenceFor(env, deps, leadEmail, "lead replied", (seq) => `Not needed: ${deps.esc(seq.lead_name)} replied. Their reply has its own card.`);
+}
+
+// Stops a lead's sequence for any reason (reply, call booked). Returns the step reached, or null if none was running.
+export async function stopSequenceFor(env, deps, leadEmail, reason, cardLine) {
   try {
     const seq = await loadSeq(env, leadEmail);
-    if (!seq || seq.status !== "active") return;
-    if (seq.step > 0) await logFu(env, "reply", seq);
+    if (!seq || seq.status !== "active") return null;
+    if (seq.step > 0) await logFu(env, reason === "call booked" ? "booked" : "reply", seq);
     seq.status = "stopped";
-    seq.stop_reason = "lead replied";
+    seq.stop_reason = reason;
     const pending = seq.pending;
     seq.pending = null;
     seq.pending_since = 0;
     await saveSeq(env, seq);
-    if (pending) await closeCard(env, deps, pending, `Not needed: ${deps.esc(seq.lead_name)} replied. Their reply has its own card.`).catch(() => {});
+    if (pending) await closeCard(env, deps, pending, typeof cardLine === "function" ? cardLine(seq) : cardLine).catch(() => {});
+    return seq.step;
   } catch (err) {
     console.warn(`Follow-up stop failed for ${leadEmail}: ${err.message}`);
+    return null;
   }
+}
+
+// Where a lead's follow-ups stand (for the booking notice).
+export async function sequenceInfo(env, leadEmail) {
+  const seq = await loadSeq(env, leadEmail).catch(() => null);
+  return seq ? { status: seq.status, step: seq.step, campaign: seq.campaign_name, stop_reason: seq.stop_reason || "" } : null;
 }
 
 /* ---------- Instantly thread ---------- */
@@ -196,10 +210,11 @@ Earlier follow-ups we sent: ${seq.history.filter((h) => h.sent).map((h) => `#${h
 EMAIL THREAD (oldest first):
 ${transcript.slice(-9000)}${deps.researchText(research)}`;
 
+  const learned = deps.learnedRulesText ? await deps.learnedRulesText(env, { channel: "followup", brand: brand.key }) : "";
   const body = JSON.stringify({
     model: env.CLAUDE_MODEL,
-    max_tokens: 700,
-    system: deps.buildSystemPrompt(env, calendly, brand) + followupPrompt(n, cfg(env).steps, daysQuiet),
+    max_tokens: 1500,
+    system: deps.buildSystemPrompt(env, calendly, brand) + followupPrompt(n, cfg(env).steps, daysQuiet) + learned,
     messages: [{ role: "user", content: user }],
   });
   let res;
@@ -218,7 +233,7 @@ ${transcript.slice(-9000)}${deps.researchText(research)}`;
   if (!res.ok) throw new Error(err);
   const data = await res.json();
   const text = (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
-  const obj = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  const obj = parseJsonAnswer(text);
   return {
     brand: brand.team,
     action: obj.action === "NO_REPLY" ? "NO_REPLY" : "DRAFT",
@@ -362,11 +377,55 @@ export async function runFollowups(env, deps, opts = {}) {
   return out;
 }
 
-// Every 15 minutes: remind about cards waiting 24h, expire cards waiting 48h.
+// Every 15 minutes, for each follow-up card still waiting for a click:
+//  1. the lead replied, or someone sent the follow-up from Unibox -> close the card (no buttons left)
+//  2. waiting 24h -> remind the approver; waiting 48h -> expire and stop the sequence
+const THREAD_CHECK_EVERY_MS = 14 * 60e3;
+const THREAD_CHECKS_PER_RUN = 25;
+
 export async function followupReminders(env, deps) {
   if (!cfg(env).on) return;
+  const c = cfg(env);
   const now = Date.now();
   const list = await env.HANDOFF_KV.list({ prefix: "fuseq:" });
+  let checks = 0;
+  const waiting = list.keys.filter((k) => k.metadata?.s === "active" && k.metadata?.p)
+    .sort((a, b) => (a.metadata.k || 0) - (b.metadata.k || 0));   // least recently checked first
+  for (const k of waiting) {
+    if (checks >= THREAD_CHECKS_PER_RUN || now - (k.metadata.k || 0) < THREAD_CHECK_EVERY_MS || now - k.metadata.p < 5 * 60e3) continue;
+    checks++;
+    const seq = await loadSeq(env, k.name.slice(6));
+    if (!seq?.pending) continue;
+    let thread;
+    try { thread = await threadState(env, seq); } catch (err) { console.warn(`Follow-up thread check failed for ${seq.lead_email}: ${err.message}`); continue; }
+    const id = seq.pending;
+    seq.last_check = now;
+    if (thread.leadAfter) {
+      if (seq.step > 0) await logFu(env, "reply", seq);
+      seq.status = "stopped"; seq.stop_reason = "lead replied"; seq.pending = null; seq.pending_since = 0;
+      await saveSeq(env, seq);
+      await closeCard(env, deps, id, `Not needed: ${deps.esc(seq.lead_name)} replied ${deps.slackTime(when(thread.leadAfter))}. Their reply has its own card.`).catch(() => {});
+      continue;
+    }
+    if (thread.oursAfter) {
+      // Sent by hand (Unibox) instead of from the card: it counts as this step.
+      const o = thread.oursAfter;
+      const card = await deps.loadDraft(env, id).catch(() => null);
+      const step = card?.step || seq.step + 1;
+      const at = when(o);
+      seq.step = step;
+      seq.history.push({ step, sent: true, text: String(o.content_preview || "").slice(0, 300), at, by: "unibox" });
+      seq.last_our_at = at; seq.due_at = at + c.gapMs; seq.pending = null; seq.pending_since = 0;
+      if (seq.step >= c.steps) { seq.status = "done"; seq.stop_reason = `all ${c.steps} follow-ups sent`; }
+      await saveSeq(env, seq);
+      await logFu(env, "sent", seq, { u: 1 });
+      const preview = String(o.content_preview || "").replace(/\s+/g, " ").slice(0, 120);
+      await closeCard(env, deps, id, `Sent from Unibox by ${deps.esc(o.from_address_email || o.eaccount || "the team")} ${deps.slackTime(at)}${preview ? `: "${deps.esc(preview)}"` : ""}. Counted as follow-up ${step}${seq.status === "done" ? " (last one)" : `; next in ${Math.round(c.gapMs / 3600e3)}h if no reply`}.`, "sent_elsewhere").catch(() => {});
+      continue;
+    }
+    await saveSeq(env, seq);   // remember the check time
+  }
+
   for (const k of list.keys) {
     const m = k.metadata || {};
     if (m.s !== "active" || !m.p) continue;
@@ -517,6 +576,7 @@ async function sendFollowup(env, deps, rec, rawText, userId, responseUrl, edited
   card.status = "sent"; card.sent_text = text; card.sent_at = sentAt;
   card.edited = Boolean(edited && text.trim() !== String(card.draft || "").trim());
   await deps.saveDraft(env, card);
+  if (card.edited && deps.recordFeedback) await deps.recordFeedback(env, { kind: "edit", channel: "followup", rec: card, finalText: text, userId });
   seq.step = card.step;
   seq.history.push({ step: card.step, sent: true, text, at: sentAt, by: userId });
   seq.last_our_at = sentAt; seq.due_at = sentAt + c.gapMs; seq.pending = null; seq.pending_since = 0;
@@ -572,7 +632,7 @@ export async function handleFollowupRoute(env, url, deps) {
     if (url.pathname.endsWith("/list")) {
       const list = await env.HANDOFF_KV.list({ prefix: "fuseq:" });
       return Response.json(list.keys.map((k) => ({
-        lead: k.name.slice(6), status: k.metadata?.s, step: k.metadata?.n,
+        lead: k.name.slice(6), campaign: k.metadata?.c || "", status: k.metadata?.s, step: k.metadata?.n, stop_reason: k.metadata?.x || "",
         due: k.metadata?.d ? new Date(k.metadata.d).toISOString() : "", card_waiting_since: k.metadata?.p ? new Date(k.metadata.p).toISOString() : "",
       })));
     }
@@ -580,4 +640,12 @@ export async function handleFollowupRoute(env, url, deps) {
   } catch (err) {
     return Response.json({ error: err.message }, { status: 500 });
   }
+}
+
+// The JSON object inside a model answer (tolerates ```json fences or a sentence around it).
+function parseJsonAnswer(text) {
+  const t = String(text || "").replace(/```(?:json)?/gi, "");
+  const start = t.indexOf("{"), end = t.lastIndexOf("}");
+  if (start === -1 || end <= start) throw new Error(`Claude did not return JSON (answer started: ${JSON.stringify(t.slice(0, 120))})`);
+  return JSON.parse(t.slice(start, end + 1));
 }

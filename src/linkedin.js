@@ -182,10 +182,11 @@ ${ev.text}
 CONVERSATION SO FAR (oldest first):
 ${history.length ? transcript(history, ev.first_name) : "(not available, only the latest message)"}${deps.researchText(research)}`;
 
+  const learned = deps.learnedRulesText ? await deps.learnedRulesText(env, { channel: "linkedin", brand: brand.key }) : "";
   const body = JSON.stringify({
     model: env.CLAUDE_MODEL,
-    max_tokens: 800,
-    system: deps.buildLinkedinPrompt(env, calendly, brand),
+    max_tokens: 1500,
+    system: deps.buildLinkedinPrompt(env, calendly, brand) + learned,
     messages: [{ role: "user", content: user }],
   });
   let res;
@@ -204,7 +205,7 @@ ${history.length ? transcript(history, ev.first_name) : "(not available, only th
   if (!res.ok) throw new Error(err);
   const data = await res.json();
   const text = (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
-  const obj = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+  const obj = parseJsonAnswer(text);
   const action = ["DRAFT", "ESCALATE", "NO_REPLY"].includes(obj.action) ? obj.action : "ESCALATE";
   const out = {
     brand: brand.team,
@@ -405,6 +406,7 @@ export async function handleLinkedinView(env, ctx, deps, payload, userId) {
     const reason = view.state?.values?.reason?.text?.value?.trim() || "(no reason given)";
     ctx.waitUntil((async () => {
       await closeLinkedin(env, deps, rec, "rejected", userId, `Rejected by <@${userId}>: ${deps.esc(reason)}`);
+      if (deps.recordFeedback) await deps.recordFeedback(env, { kind: "reject", channel: "linkedin", rec, reason, userId });
       if (env.SLACK_EDITS_CHANNEL) {
         await deps.slackPost(env, env.SLACK_EDITS_CHANNEL, {
           text: `LinkedIn draft rejected: ${rec.lead_name}`,
@@ -463,6 +465,7 @@ async function sendLinkedin(env, deps, rec, rawText, userId, responseUrl, edited
   }
   fresh.status = "sent";
   fresh.edited = Boolean(edited && text.trim() !== (fresh.draft || "").trim());
+  if (fresh.edited && deps.recordFeedback) await deps.recordFeedback(env, { kind: "edit", channel: "linkedin", rec: fresh, finalText: text, userId });
   fresh.sent_text = text;
   fresh.sent_at = Date.now();
   await deps.saveDraft(env, fresh);
@@ -489,4 +492,12 @@ export async function handleAimfoxLast(env, url) {
     out.push({ received: new Date(Number(k.slice(6))).toISOString(), parsed: parseAimfoxEvent(payload), payload });
   }
   return Response.json(out);
+}
+
+// The JSON object inside a model answer (tolerates ```json fences or a sentence around it).
+function parseJsonAnswer(text) {
+  const t = String(text || "").replace(/```(?:json)?/gi, "");
+  const start = t.indexOf("{"), end = t.lastIndexOf("}");
+  if (start === -1 || end <= start) throw new Error(`Claude did not return JSON (answer started: ${JSON.stringify(t.slice(0, 120))})`);
+  return JSON.parse(t.slice(start, end + 1));
 }

@@ -1,11 +1,50 @@
+// TPX outbound worker (Cloudflare Workers, JavaScript)
+//
+// 1. LinkedIn handoff (cron, daily 05:00 UTC + manual /run):
+//    Instantly leads that finished a sequence with no reply -> Aimfox campaign targets.
+// 2. Slack reply approval:
+//    Instantly reply_received webhook -> Claude drafts a reply -> Slack card with
+//    [Approve & send] [Edit] [Reject] -> on approval the worker sends it via the Instantly API
+//    from the same inbox, in the same thread. Nothing is ever sent without a click.
+// 4. PodPitch client updates (cron every 15 min + daily digest): host replies and new matches
+//    from PodPitch -> #podpitch-clients-updates. Read-only PodPitch login (secret PODPITCH_OAUTH).
+// 3. Lead research (ON HOLD; needs the REPLY_QUEUE binding, Workers Paid): before drafting, reads the lead's
+//    website and runs an AI visibility check (Claude web search). One website detail may be used
+//    in the draft; the visibility result is shown on the Slack card only.
+//
+// Routes
+//   GET  /                       health check
+//   GET  /run?key=RUN_SECRET     manual LinkedIn handoff (&dry=1 to preview)
+//   GET  /aimfox/campaigns?key=RUN_SECRET   all Instantly + Aimfox campaign IDs and the current mapping
+//   POST /instantly/reply?key=INSTANTLY_WEBHOOK_SECRET   Instantly webhook (event: reply_received)
+//   POST /slack/interact         Slack interactivity (buttons + modals)
+//   GET  /podpitch/run?key=RUN_SECRET[&dry=1][&since_hours=48]   PodPitch host replies now
+//   GET  /podpitch/digest?key=RUN_SECRET[&dry=1]                 PodPitch new-matches digest now
+//
+// Secrets (npx wrangler secret put NAME):
+//   INSTANTLY_API_KEY, AIMFOX_API_KEY, RUN_SECRET, SLACK_WEBHOOK_URL,
+//   ANTHROPIC_API_KEY, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, INSTANTLY_WEBHOOK_SECRET
+// Vars (wrangler.jsonc): CAMPAIGN_MAP, CLAUDE_MODEL, CALENDLY_URL, SLACK_APPROVERS,
+//   SLACK_REPLIES_CHANNEL, SLACK_ESCALATIONS_CHANNEL, SLACK_EDITS_CHANNEL, PODPITCH_MCP_URL,
+//   QUERY_MODEL, RESEARCH_ENABLED ("true"/"false"), RESEARCH_MODEL (optional)
+// Secrets also: PODPITCH_OAUTH (PodPitch login for client updates); PODPITCH_API_KEY optional
+// KV: HANDOFF_KV (handoff done-markers, lead threads, research cache; drafts from before v2)
+// Durable Objects: DRAFTS (reply drafts, strongly consistent), PP_AUTH (PodPitch login)
+// Queue: REPLY_QUEUE (producer + consumer "tpx-replies"); without it replies run inline as before
+// 5. LinkedIn replies (linkedin.js): Aimfox "New Reply" webhook -> POST /aimfox/webhook?key=AIMFOX_WEBHOOK_SECRET
+//    -> LinkedIn-style draft -> card in SLACK_LINKEDIN_CHANNEL -> Approve sends it through Aimfox.
+
 import { buildSystemPrompt, buildLinkedinPrompt, cleanCalendlyLinks, calendlyFor, brandFor, brandByKey } from "./prompt.js";
 export { PodpitchAuth } from "./podpitch-auth.js";
 export { DraftStore } from "./draft-store.js";
 import { isPodcastThread, findPodcastCandidates, addListenLinks } from "./podpitch.js";
 import { researchLead, shouldResearch } from "./research.js";
 import { runPodpitchUpdates, runPodpitchDigest, runPodpitchTest } from "./podpitch-updates.js";
-import { runWeeklyReport, logDraft, logHandoff, logPodpitch } from "./weekly-report.js";
+import { runWeeklyReport, logDraft, logHandoff, logPodpitch, handleReportPage } from "./weekly-report.js";
+import { handleCalendlyWebhook, handleCalendlyRoute, preCallBriefs } from "./calendly.js";
+import { stopSequenceFor, sequenceInfo } from "./followups.js";
 import { startSequence, stopOnLeadReply, runFollowups, followupReminders, handleFollowupAction, handleFollowupView, handleFollowupRoute } from "./followups.js";
+import { recordFeedback, learnedRulesText, runStyleReview, handleLearningAction, handleLearningView, handleLearningRoute } from "./learning.js";
 import { handleAimfoxWebhook, runLinkedin, handleLinkedinAction, handleLinkedinView, handleAimfoxLast } from "./linkedin.js";
 
 const PODPITCH_POLL_CRON = "*/15 * * * *";   // host replies
@@ -29,6 +68,8 @@ const SLACK_MAX_AGE_SECONDS = 300;         // reject Slack requests older than 5
 const CLAUDE_RETRY_DELAYS_MS = [2000, 5000]; // 2 retries; total stays inside the ~30s background limit
 
 export default {
+  // Queue consumer: each message is one Instantly reply (or a Slack "Retry draft").
+  // runDraft never throws (it posts a failure card with a Retry button), so every message is acked.
   async queue(batch, env) {
     for (const msg of batch.messages) {
       const { event, colo, retriedBy, kind, id, payload } = msg.body || {};
@@ -44,6 +85,7 @@ export default {
       // Same 15-minute tick: close cards whose lead was already answered in Unibox.
       ctx.waitUntil(sweepAnswered(env).catch((e) => console.error(`Answered sweep failed: ${e.message}`)));
       ctx.waitUntil(followupReminders(env, fuDeps()).catch((e) => console.error(`Follow-up reminders failed: ${e.message}`)));
+      ctx.waitUntil(preCallBriefs(env, calDeps()).catch((e) => console.error(`Pre-call briefs failed: ${e.message}`)));
       return;
     }
     if (event.cron === PODPITCH_DIGEST_CRON) {
@@ -59,6 +101,9 @@ export default {
     if (event.cron === WEEKLY_REPORT_CRON) {
       ctx.waitUntil(runWeeklyReport(env, { slackPost, esc }).catch((e) =>
         slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly report FAILED: ${e.message}` }).catch(() => {})));
+      // Self-learning: review the week's edits and propose style rules in #outbound-edits.
+      ctx.waitUntil(runStyleReview(env, liDeps()).catch((e) =>
+        slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly style review FAILED: ${e.message}` }).catch(() => {})));
       return;
     }
     ctx.waitUntil(runHandoff(env).catch((e) =>
@@ -73,7 +118,11 @@ export default {
       if (url.pathname === "/podpitch/run" || url.pathname === "/podpitch/digest" || url.pathname === "/podpitch/test") return handlePodpitchRun(env, url);
       if (url.pathname === "/drafts/sweep") return handleSweepRun(env, url);
       if (url.pathname === "/report/weekly") return handleReportRun(env, url);
+      if (url.pathname.startsWith("/r/")) return handleReportPage(env, url.pathname.slice(3));
       if (url.pathname.startsWith("/followups/")) return handleFollowupRoute(env, url, fuDeps());
+      if (url.pathname.startsWith("/learning/")) return handleLearningRoute(env, url, liDeps());
+      if (url.pathname === "/calendly/webhook" && request.method === "POST") return handleCalendlyWebhook(request, env, ctx, url, calDeps());
+      if (url.pathname.startsWith("/calendly/")) return handleCalendlyRoute(env, url, calDeps());
       if (url.pathname === "/aimfox/webhook" && request.method === "POST") return handleAimfoxWebhook(request, env, ctx, url, liDeps());
       if (url.pathname === "/aimfox/last") return handleAimfoxLast(env, url);
       if (url.pathname === "/instantly/reply" && request.method === "POST") return handleInstantlyReply(request, env, ctx, url);
@@ -86,6 +135,10 @@ export default {
   },
 };
 
+/* =========================================================================
+ * PODPITCH CLIENT UPDATES (manual run + failure alert)
+ * ========================================================================= */
+
 async function handlePodpitchRun(env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   const opts = { dry: url.searchParams.get("dry") === "1", sinceHours: Number(url.searchParams.get("since_hours") || 0) };
@@ -97,8 +150,15 @@ async function handlePodpitchRun(env, url) {
     return Response.json({ error: err.message }, { status: 500 });
   }
 }
+
+// Alerts in #outbound-escalations, without spam:
+//  * login problems: right away (a person must run podpitch-login.mjs again)
+//  * temporary problems (PodPitch slow or down): only after 3 failed runs in a row (~45 min)
+//  * at most one alert per 6 hours
 async function podpitchAlert(env, what, err) {
   console.error(`PodPitch ${what} failed: ${err.message}`);
+  // Only a real login failure needs a person. "Network connection lost (step: login token)" is a passing
+  // network blip during the token step: it retries by itself, so it waits for 3 failures like other blips.
   const login = /login expired|invalid_grant|PODPITCH_OAUTH|\b401\b|unauthorized/i.test(err.message) &&
     !/network connection lost|timed out|fetch failed|ECONNRESET|\b5\d\d\b/i.test(err.message);
   const fails = Number((await env.HANDOFF_KV.get("pp:fails")) || 0) + 1;
@@ -115,6 +175,10 @@ async function podpitchAlert(env, what, err) {
   }).catch(() => {});
 }
 
+/* =========================================================================
+ * 1. LINKEDIN HANDOFF -> Aimfox  (report in #aimfox-updates)
+ * ========================================================================= */
+
 async function handleRun(request, env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   try {
@@ -125,12 +189,52 @@ async function handleRun(request, env, url) {
   }
 }
 
-async function runHandoff(env, dryRun = false) {
+// CAMPAIGN_MAP keys are either an Instantly campaign ID or words from the campaign NAME
+// (e.g. "Finance Campaign" matches "Finance Campaign 11/19/26" and next month's "Finance Campaign 12/10/26").
+// Name keys survive campaigns being re-created; IDs break when a campaign is deleted.
+async function resolveCampaignMap(env) {
   const map = JSON.parse(env.CAMPAIGN_MAP || "{}");
+  const pairs = [];
+  const nameKeys = Object.entries(map).filter(([k]) => !/^[0-9a-f-]{36}$/i.test(k));
+  for (const [k, v] of Object.entries(map)) if (/^[0-9a-f-]{36}$/i.test(k)) pairs.push([k, v, ""]);
+  if (nameKeys.length) {
+    const all = await listInstantlyCampaigns(env);
+    for (const [words, aimfox] of nameKeys) {
+      const re = new RegExp(`\\b${words.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+      const hits = all.filter((c) => re.test(c.name) && c.status !== 0);   // not drafts
+      if (!hits.length) pairs.push([`name:${words}`, aimfox, `No Instantly campaign name contains "${words}".`]);
+      for (const c of hits) if (!pairs.some(([id]) => id === c.id)) pairs.push([c.id, aimfox, ""]);
+    }
+  }
+  return pairs;
+}
+
+async function listInstantlyCampaigns(env) {
+  const out = [];
+  let after;
+  for (let i = 0; i < 10; i++) {
+    const qs = new URLSearchParams({ limit: "100", ...(after ? { starting_after: after } : {}) });
+    const res = await fetch(`${INSTANTLY_BASE}/campaigns?${qs}`, { headers: { Authorization: `Bearer ${env.INSTANTLY_API_KEY}` } });
+    if (!res.ok) throw new Error(`Instantly campaigns list ${res.status}`);
+    const data = await res.json();
+    out.push(...(data.items || []).map((c) => ({ id: c.id, name: c.name || "", status: c.status })));
+    after = data.next_starting_after;
+    if (!after || !(data.items || []).length) break;
+  }
+  return out;
+}
+
+async function runHandoff(env, dryRun = false) {
   const summary = { dryRun, moved: 0, failed: 0, skippedNoLinkedIn: 0, alreadyDone: 0, campaigns: [], details: [] };
   const aimfoxNames = await aimfoxCampaignNames(env);
+  const pairs = await resolveCampaignMap(env);
 
-  for (const [instantlyCampaign, aimfoxCampaign] of Object.entries(map)) {
+  for (const [instantlyCampaign, aimfoxCampaign, mapError] of pairs) {
+    if (mapError) {
+      summary.campaigns.push({ instantly_id: instantlyCampaign, instantly_name: instantlyCampaign.replace(/^name:/, ""), aimfox_id: aimfoxCampaign,
+        aimfox_name: aimfoxNames[aimfoxCampaign] || aimfoxCampaign, moved: [], failed: [], noLinkedIn: [], alreadyDone: 0, error: mapError });
+      continue;
+    }
     const camp = {
       instantly_id: instantlyCampaign,
       instantly_name: await instantlyCampaignName(env, instantlyCampaign),
@@ -364,6 +468,10 @@ function cleanLinkedIn(raw) {
     return null;
   }
 }
+
+/* =========================================================================
+ * 2a. INSTANTLY WEBHOOK -> CLAUDE DRAFT -> SLACK CARD
+ * ========================================================================= */
 
 async function handleInstantlyReply(request, env, ctx, url) {
   if (url.searchParams.get("key") !== env.INSTANTLY_WEBHOOK_SECRET) {
@@ -667,10 +775,11 @@ ${latest}
 FULL THREAD (newest first, includes our earlier emails):
 ${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesText(candidates, isPodcastThread(event))}`;
 
+  const learned = await learnedRulesText(env, { channel: "email", brand: brandFor(env, event).key });
   const body = JSON.stringify({
     model: env.CLAUDE_MODEL,
-    max_tokens: 1000,
-    system: buildSystemPrompt(env, calendlyFor(env, event), brandFor(env, event)),
+    max_tokens: 2500,
+    system: buildSystemPrompt(env, calendlyFor(env, event), brandFor(env, event)) + learned,
     messages: [{ role: "user", content: userContent }],
   });
 
@@ -696,14 +805,39 @@ ${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesT
   if (!res.ok) throw new Error(lastErr);
   const data = await res.json();
   const text = (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
-  return parseModelJson(text);
+  if (extractJson(text)) return parseModelJson(text);
+
+  // Newer models sometimes answer in prose or run long. Ask once more for the JSON only.
+  console.warn(`Draft not JSON (stop: ${data.stop_reason}); asking again`);
+  const again = await fetch(ANTHROPIC_URL, {
+    method: "POST",
+    headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({
+      ...JSON.parse(body),
+      messages: [
+        { role: "user", content: userContent },
+        { role: "assistant", content: text.trim() || "(no answer)" },
+        { role: "user", content: "That was not one valid JSON object. Reply again with ONLY the JSON object described in OUTPUT FORMAT, nothing before or after it, and keep the draft short." },
+      ],
+    }),
+  });
+  if (!again.ok) throw new Error(`Claude did not return JSON (stop: ${data.stop_reason}); retry failed ${again.status}`);
+  const d2 = await again.json();
+  return parseModelJson((d2.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
+}
+
+// Pulls the JSON object out of the model's answer, even with ```json fences or a sentence around it.
+export function extractJson(text) {
+  const t = String(text || "").replace(/```(?:json)?/gi, "");
+  const start = t.indexOf("{");
+  const end = t.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  try { return JSON.parse(t.slice(start, end + 1)); } catch { return null; }
 }
 
 function parseModelJson(text) {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start === -1 || end === -1) throw new Error("Claude did not return JSON");
-  const obj = JSON.parse(text.slice(start, end + 1));
+  const obj = extractJson(text);
+  if (!obj) throw new Error(`Claude did not return JSON (answer started: ${JSON.stringify(String(text).slice(0, 120))})`);
   const action = ["DRAFT", "ESCALATE", "NO_REPLY"].includes(obj.action) ? obj.action : "ESCALATE";
   return {
     intent: String(obj.intent || "OTHER"),
@@ -788,6 +922,7 @@ async function handleSlackInteract(request, env, ctx) {
     }
     if (String(action.action_id).startsWith("li_")) return handleLinkedinAction(env, ctx, liDeps(), payload, action, userId);
     if (String(action.action_id).startsWith("fu_")) return handleFollowupAction(env, ctx, fuDeps(), payload, action, userId);
+    if (String(action.action_id).startsWith("lr_")) return handleLearningAction(env, ctx, liDeps(), payload, action, userId);
     const emailId = action.value;
 
     if (action.action_id === "retry_draft") {
@@ -855,6 +990,7 @@ async function handleSlackInteract(request, env, ctx) {
     }
     if (String(view.callback_id).startsWith("li_")) return handleLinkedinView(env, ctx, liDeps(), payload, userId);
     if (String(view.callback_id).startsWith("fu_")) return handleFollowupView(env, ctx, fuDeps(), payload, userId);
+    if (String(view.callback_id).startsWith("lr_")) return handleLearningView(env, ctx, liDeps(), payload, userId);
     const rec = await loadDraft(env, emailId);
     if (!rec || rec.status === "processing") return Response.json({ response_action: "errors", errors: { body: draftMissingText(rec) } });
 
@@ -1011,6 +1147,8 @@ async function guardPending(rec, responseUrl) {
 
 // Tuning loop: every edit or rejection lands in #outbound-edits.
 async function logEdit(env, rec, finalText, userId, reason) {
+  // Self-learning: keep the before/after (or the rejection reason) for the weekly style review.
+  await recordFeedback(env, { kind: finalText ? "edit" : "reject", channel: "email", rec, finalText, reason, userId });
   if (!env.SLACK_EDITS_CHANNEL) return;
   const blocks = [
     section(`*${finalText ? "Edited before send" : "Rejected"}* by <@${userId}> · ${esc(rec.lead_name)} · ${esc(rec.campaign_name)} · intent ${esc(rec.intent)}`),
@@ -1153,6 +1291,28 @@ const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").
 const quote = (s) => esc(String(s || "").slice(0, 2500)).split("\n").map((l) => `>${l}`).join("\n");
 const slackTime = (ms) => `<!date^${Math.floor(ms / 1000)}^{date_short_pretty} {time}|${new Date(ms).toISOString()}>`;
 
+// Everything calendly.js needs from this file.
+function calDeps() {
+  return { ...fuDeps(), stopSequenceFor, sequenceInfo, closeReplyCardsFor };
+}
+
+// Closes every reply card still waiting for a click for this lead (e.g. they booked a call). Returns how many.
+async function closeReplyCardsFor(env, leadEmail, line) {
+  const email = String(leadEmail || "").toLowerCase();
+  const list = await env.HANDOFF_KV.list({ prefix: "pend:" });
+  let n = 0;
+  for (const k of list.keys) {
+    const id = k.name.slice(5);
+    const rec = await loadDraft(env, id).catch(() => null);
+    if (!rec || rec.status !== "pending" || String(rec.lead_email || "").toLowerCase() !== email) continue;
+    const lock = await swapDraft(env, id, "pending", (r) => ({ ...r, status: "booked", acted_at: Date.now() }));
+    if (!lock.ok) continue;
+    await updateCard(env, lock.current, line).catch(() => {});
+    n++;
+  }
+  return n;
+}
+
 // Everything followups.js needs from this file.
 function fuDeps() {
   return {
@@ -1166,6 +1326,7 @@ function liDeps() {
     slackPost, slackApi, ephemeral, section, esc, quote, slackTime,
     saveDraft, loadDraft, deleteDraft, claimDraft, swapDraft, waitForDraft, draftMissingText,
     researchLead, researchText, brandFor, calendlyFor, cleanCalendlyLinks, buildLinkedinPrompt,
+    recordFeedback, learnedRulesText,
   };
 }
 

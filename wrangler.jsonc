@@ -22,20 +22,23 @@
   },
 
   "vars": {
-    // LinkedIn handoff: Instantly campaign ID -> Aimfox campaign ID
-    // Warm Lead Campaign (new, Nov 9) -> Aimfox Warm lead | Finance Podcast Double Down + Finance Wide Net -> Aimfox Finance
-    "CAMPAIGN_MAP": "{\"6a3797c3-b6b6-418b-8bd3-ad5026d0e6e7\":\"6f22e51e-1a4f-43f5-b736-5e726969d6dc\",\"2d9b83e5-64a0-46cd-a075-4d4de489cab2\":\"cd653611-6dba-4dee-88bd-e5ad932c2a23\",\"374eb15d-6ee4-446c-bea3-f250e1a9ced6\":\"cd653611-6dba-4dee-88bd-e5ad932c2a23\"}",
+    // LinkedIn handoff: Instantly campaign -> Aimfox campaign ID.
+    // Keys are words from the Instantly campaign NAME (or an exact campaign ID). Name keys keep working when a
+    // campaign is re-created with a new ID: "Finance Campaign" matches "Finance Campaign 11/19/26" and later ones.
+    // Warm Lead Campaign -> Aimfox Instantly Warm Lead | Finance Campaign ... -> Aimfox ASIE Finance Campaign
+    "CAMPAIGN_MAP": "{\"Warm Lead\":\"6f22e51e-1a4f-43f5-b736-5e726969d6dc\",\"Finance Campaign\":\"cd653611-6dba-4dee-88bd-e5ad932c2a23\"}",
 
     // Reply drafting
-    "CLAUDE_MODEL": "claude-sonnet-4-5",
+    // claude-sonnet-4-5 was retired by Anthropic on 2026-11-30. Check
+    // https://platform.claude.com/docs/en/about-claude/model-deprecations before changing models.
+    "CLAUDE_MODEL": "claude-sonnet-5-5",
 
     // One booking link for every campaign
     "CALENDLY_URL": "https://calendly.com/contact-aisearchengineers/strategy-in",
     // Per-campaign booking links: campaign ID, or a word in the campaign name -> link
-    // Which company the replies write as, per campaign (campaign ID or a word in its name).
-    // Values: "asie" or "tpx". Any campaign not listed is "tpx" (Trustpoint Xposure). ASIE = Finance + Law campaigns,
-    // and any Aimfox campaign with "ASIE" in its name.
-    "BRAND_MAP": "{\"2d9b83e5-64a0-46cd-a075-4d4de489cab2\":\"asie\",\"374eb15d-6ee4-446c-bea3-f250e1a9ced6\":\"asie\",\"68017a47-c704-4595-bfac-023dc9a364a7\":\"asie\",\"ASIE\":\"asie\"}",
+    // Which company the replies write as, by words in the campaign NAME (first match wins, so CRD comes first).
+    // "asie" = AI Search Engineers, "tpx" = Trustpoint Xposure (also every campaign that matches nothing).
+    "BRAND_MAP": "{\"CRD\":\"tpx\",\"Finance\":\"asie\",\"Law\":\"asie\",\"AI Search Engineers\":\"asie\",\"ASIE\":\"asie\"}",
     // Booking link exception: the Ecommerce CRD campaign keeps its Credancy link (Aman, Nov 17).
     // It still writes as TPX. Every other campaign uses CALENDLY_URL (ASIE strategy link).
     "CALENDLY_MAP": "{\"ee4f6cbe-c6f8-49e9-8447-6d282e146d4c\":\"https://calendly.com/credancy/15min\",\"CRD\":\"https://calendly.com/credancy/15min\"}",
@@ -47,6 +50,9 @@
     "SLACK_AIMFOX_CHANNEL": "C0CCL7LCSCS",
     // LinkedIn reply cards (#tpx-linkedin-replies). Empty = the replies channel.
     "SLACK_LINKEDIN_CHANNEL": "C0CGB246GMS",
+    // Calendly bookings (calendly.js) -> #bookings. Tokens are secrets: CALENDLY_TOKEN_ASIE, CALENDLY_TOKEN_TPX.
+    // Register the webhooks once with /calendly/setup?key=RUN_SECRET (private channel: /invite @TPX Outbound Bot).
+    "SLACK_BOOKINGS_CHANNEL": "C0CNTNUB68J",
     // Follow-ups (followups.js): 4 steps, one per business day, cards in #tpx-followups for approval.
     // FOLLOWUP_CHANNEL empty = the replies channel. A private channel needs /invite @TPX Outbound Bot.
     "FOLLOWUP_ENABLED": "true",
@@ -54,12 +60,21 @@
     "FOLLOWUP_GAP_HOURS": "24",
     "FOLLOWUP_SKIP_WEEKENDS": "true",
     "FOLLOWUP_CHANNEL": "C0CJFFRQJ6P",
+    // Self-learning loop (learning.js): edits are saved; every Monday Claude proposes style rules in
+    // #outbound-edits for approval. MIN_EVIDENCE = how many similar edits before a rule is proposed,
+    // MIN_EDITS = fewest edits in a week before a review runs at all.
+    "LEARNING_ENABLED": "true",
+    "LEARNING_MIN_EVIDENCE": "3",
+    "LEARNING_MIN_EDITS": "5",
+    // Weekly report format: "link" = short Slack message + "Open full report" button to a web page
+    // (charts, tables; link works for 6 months). "slack" = the whole report inside Slack as before.
+    "REPORT_FORMAT": "link",
     // Weekly report channel (Monday). Empty = the replies channel. A private channel needs the bot
     // invited (/invite @TPX Outbound Bot), otherwise Slack answers channel_not_found.
     "SLACK_REPORT_CHANNEL": "",
 
     // Approvers: Slack MEMBER IDs (start with U), comma-separated
-    "SLACK_APPROVERS": "U0A0H0SKBSS",
+    "SLACK_APPROVERS": "U0A0H0SKBSS,U0CHNTZ2KFH",
 
     // PodPitch MCP (read-only show search for podcast-pitch replies). Key is a secret: PODPITCH_API_KEY
     "PODPITCH_MCP_URL": "https://api.podpitch.com/v1/mcp",
@@ -67,7 +82,7 @@
     "PODPITCH_TIMEOUT_MS": "15000",
 
     // Small fast model that turns the lead's profile into podcast search terms
-    "QUERY_MODEL": "claude-haiku-4-5",
+    "QUERY_MODEL": "claude-haiku-5-5",
 
     // Lead research before each draft: website + public LinkedIn (via web search) -> up to 2 pain points,
     // plus an AI visibility check shown to the team only. Needs web search allowed in the Anthropic Console.
@@ -81,6 +96,18 @@
     // Messages from these domains are ours, never posted as host replies
     "PODPITCH_OUR_DOMAINS": "trustpointxposure.com"
   },
+
+  // Self-learning feedback loop storage (src/learning.js). Create once:
+  //   npx wrangler d1 create tpx-learning        -> paste the database_id it prints below
+  //   npx wrangler d1 migrations apply tpx-learning --remote
+  "d1_databases": [
+    {
+      "binding": "LEARNING_DB",
+      "database_name": "tpx-learning",
+      "database_id": "f134713f-b576-4c75-b456-db670ee6b2a7",
+      "migrations_dir": "migrations"
+    }
+  ],
 
   "kv_namespaces": [
     {
