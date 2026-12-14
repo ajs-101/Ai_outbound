@@ -106,7 +106,40 @@ export async function recordFeedback(env, { kind, channel, rec, finalText, reaso
 
 /* ---------- storage: D1 when LEARNING_DB is bound, KV otherwise ---------- */
 
-const db = (env) => env.LEARNING_DB || null;
+// D1 sometimes drops a query with "Network connection lost" / "object to be reset" / overloaded. Cloudflare's advice is
+// to retry, so every query goes through a wrapper that retries those errors up to 4 times (0.5s, 1s, 2s, 4s).
+// All our writes are INSERT OR REPLACE / UPDATE / DELETE by id, so running one twice is harmless.
+const TRANSIENT_D1 = /network connection lost|connection (was )?(reset|closed)|object to be reset|storage operation exceeded|overloaded|internal error|timed? ?out|try again|D1_ERROR: (?!.*(SQLITE_CONSTRAINT|no such (table|column)|syntax))/i;
+async function withRetry(fn, tries = 5) {
+  let wait = 500;
+  for (let i = 1; ; i++) {
+    try { return await fn(); } catch (err) {
+      if (i >= tries || !TRANSIENT_D1.test(String(err?.message || err))) throw err;
+      console.warn(`D1 retry ${i}/${tries - 1}: ${err.message}`);
+      await new Promise((r) => setTimeout(r, wait));
+      wait *= 2;
+    }
+  }
+}
+function wrapStmt(stmt) {
+  return {
+    raw: stmt,
+    bind: (...args) => wrapStmt(stmt.bind(...args)),
+    run: () => withRetry(() => stmt.run()),
+    all: () => withRetry(() => stmt.all()),
+    first: (col) => withRetry(() => (col === undefined ? stmt.first() : stmt.first(col))),
+  };
+}
+const dbCache = new WeakMap();
+const db = (env) => {
+  const d = env.LEARNING_DB;
+  if (!d) return null;
+  if (!dbCache.has(d)) dbCache.set(d, {
+    prepare: (sql) => wrapStmt(d.prepare(sql)),
+    batch: (stmts) => withRetry(() => d.batch(stmts.map((x) => x.raw || x))),
+  });
+  return dbCache.get(d);
+};
 const j = (v, d) => { try { return v ? JSON.parse(v) : d; } catch { return d; } };
 
 const fromRow = (r) => ({

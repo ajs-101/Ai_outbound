@@ -88,6 +88,7 @@
     // plus an AI visibility check shown to the team only. Needs web search allowed in the Anthropic Console.
     // "false" switches it off; drafts then use only the reply and the lead fields from Instantly.
     "RESEARCH_ENABLED": "true",
+    "INSTANTLY_STATUS_SYNC": "true",
 
     // PodPitch client updates -> #podpitch-clients-updates
     "PODPITCH_UPDATES_CHANNEL": "C0CCH7S9FSL",

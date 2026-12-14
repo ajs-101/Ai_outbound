@@ -10,8 +10,10 @@
 //   2. Their follow-up sequence stops; waiting reply / follow-up cards for them close ("Booked a call").
 //   3. A note goes into the lead's conversation thread.
 //   4. About an hour before the call, a pre-call brief is posted under the booking card.
+//   5. The lead's status in Instantly changes: booked -> "Meeting booked", cancelled -> back to "Interested",
+//      no-show -> "No show". Turn off with INSTANTLY_STATUS_SYNC = "false".
 // Reschedules update the card, cancellations and no-shows are marked. Everything is logged for the weekly report.
-// Read-only on Calendly and Instantly (Calendly: only creates/deletes our own webhook subscriptions).
+// Calendly: only creates/deletes our own webhook subscriptions. Instantly: only the lead interest status is changed.
 
 const CAL = "https://api.calendly.com";
 const INSTANTLY = "https://api.instantly.ai/api/v2";
@@ -19,6 +21,7 @@ const BOOKING_TTL = 120 * 24 * 3600;
 const LOG_TTL = 365 * 24 * 3600;
 const BRIEF_BEFORE_MS = 60 * 60e3;
 const EVENTS = ["invitee.created", "invitee.canceled", "invitee_no_show.created"];
+const STATUS = { booked: { value: 2, label: "Meeting booked" }, canceled: { value: 1, label: "Interested" }, noshow: { value: -4, label: "No show" } };
 
 const ACCOUNTS = {
   asie: { secret: "CALENDLY_TOKEN_ASIE", label: "AI Search Engineers" },
@@ -163,7 +166,9 @@ async function findSource(env, deps, email) {
     // Lead record: company, title (best effort).
     const l = await fetch(`${INSTANTLY}/leads/list`, { method: "POST", headers, body: JSON.stringify({ search: email, limit: 5 }) });
     if (l.ok) {
-      const lead = ((await l.json()).items || []).find((x) => String(x.email || "").toLowerCase() === email);
+      const all = ((await l.json()).items || []).filter((x) => String(x.email || "").toLowerCase() === email);
+      src.leads = all.map((x) => ({ id: x.id, campaign: x.campaign || "" })).filter((x) => x.id);
+      const lead = all.find((x) => x.campaign === src.campaign_id) || all[0];
       if (lead) {
         src.company = lead.company_name || lead.payload?.companyName || "";
         src.title = lead.payload?.jobTitle || lead.job_title || "";
@@ -225,6 +230,7 @@ function bookingBlocks(b, deps, statusLine) {
   if (b.rescheduled_from) ctx.push(`Moved from ${esc(fmt(b.rescheduled_from, "Asia/Karachi"))}`);
   if (b.followups_stopped) ctx.push(`Follow-ups stopped (was at step ${b.followups_stopped})`);
   if (b.cards_closed) ctx.push(`${b.cards_closed} waiting card${b.cards_closed > 1 ? "s" : ""} closed`);
+  if (b.status_line) ctx.push(b.status_line);
   if (statusLine) ctx.push(statusLine);
   if (ctx.length) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: ctx.join(" · ") }] });
   const btn = (id, label, url) => (url ? { type: "button", action_id: id, text: { type: "plain_text", text: label }, url } : null);
@@ -235,6 +241,39 @@ function bookingBlocks(b, deps, statusLine) {
   ].filter(Boolean);
   if (buttons.length) blocks.push({ type: "actions", elements: buttons });
   return blocks;
+}
+
+// Sets the lead's interest status in Instantly for every campaign they are in. Returns a short line for the card.
+async function syncInstantlyStatus(env, b, kind) {
+  if (env.INSTANTLY_STATUS_SYNC === "false" || !env.INSTANTLY_API_KEY || !b?.email) return "";
+  const st = STATUS[kind];
+  const headers = { Authorization: `Bearer ${env.INSTANTLY_API_KEY}`, "Content-Type": "application/json" };
+  let leads = b.source?.leads || [];
+  if (!leads.length) {
+    // Bookings saved before this change (or a failed lookup): find the lead now.
+    try {
+      const l = await fetch(`${INSTANTLY}/leads/list`, { method: "POST", headers, body: JSON.stringify({ search: b.email, limit: 10 }) });
+      if (l.ok) leads = ((await l.json()).items || []).filter((x) => String(x.email || "").toLowerCase() === b.email)
+        .map((x) => ({ id: x.id, campaign: x.campaign || "" })).filter((x) => x.id);
+    } catch { /* below */ }
+  }
+  if (!leads.length) return "Instantly status: lead not in Instantly, nothing to update";
+  let ok = 0;
+  const errors = [];
+  for (const lead of leads) {
+    try {
+      // Main route: the interest-status endpoint (same as changing it in Unibox).
+      let r = await fetch(`${INSTANTLY}/leads/update-interest-status`, { method: "POST", headers,
+        body: JSON.stringify({ lead_email: b.email, interest_value: st.value, ...(lead.campaign ? { campaign_id: lead.campaign } : {}) }) });
+      // Fallback: set the field on the lead record directly.
+      if (!r.ok) r = await fetch(`${INSTANTLY}/leads/${lead.id}`, { method: "PATCH", headers, body: JSON.stringify({ lt_interest_status: st.value }) });
+      if (r.ok) ok++;
+      else errors.push(`${r.status} ${(await r.text()).slice(0, 120)}`);
+    } catch (err) { errors.push(err.message); }
+  }
+  if (ok) return `Instantly status → *${st.label}*${leads.length > 1 ? ` (${ok}/${leads.length} campaigns)` : ""}`;
+  console.warn(`Instantly status update failed for ${b.email}: ${errors.join("; ")}`);
+  return `:warning: Instantly status not updated (${errors[0] || "unknown error"}). Set it in Unibox.`;
 }
 
 async function logBooking(env, event, b, extra = {}) {
@@ -286,6 +325,7 @@ async function onBooked(env, deps, acct, p) {
   const stopped = await deps.stopSequenceFor(env, deps, email, "call booked", `Not needed: ${deps.esc(b.name)} booked a call for ${callAt}.`);
   if (stopped !== null) b.followups_stopped = stopped || "none sent yet";
   b.cards_closed = await deps.closeReplyCardsFor(env, email, `Not needed: ${deps.esc(b.name)} booked a call for ${callAt}.`).catch(() => 0);
+  b.status_line = await syncInstantlyStatus(env, b, "booked").catch((e) => `:warning: Instantly status not updated (${e.message})`);
 
   const channel = channelOf(env);
   let msg;
@@ -318,6 +358,10 @@ async function onCanceled(env, deps, acct, p) {
   const who = p.cancellation?.canceled_by || "";
   const reason = p.cancellation?.reason || "";
   const line = `Cancelled${who ? ` by ${who}` : ""}${reason ? `: "${String(reason).slice(0, 200)}"` : ""}`;
+  // A reschedule also cancels the old booking; the new booking already set "Meeting booked", so leave it.
+  const status = p.rescheduled ? "" : await syncInstantlyStatus(env, b || { email: String(p.email || "").toLowerCase() }, "canceled").catch(() => "");
+  if (b) b.status_line = status;
+  if (p.rescheduled) return;
   if (b?.channel) {
     await deps.slackApi(env, "chat.update", { channel: b.channel, ts: b.ts, text: `Cancelled: ${b.name}`, blocks: bookingBlocks(b, deps, `:x: ${deps.esc(line)}`) }).catch(() => {});
     await deps.slackPost(env, b.channel, { thread_ts: b.ts, text: `:x: ${line}. Their follow-ups stay stopped; reach out from Unibox if you want to rebook.` }).catch(() => {});
@@ -325,7 +369,7 @@ async function onCanceled(env, deps, acct, p) {
     if (b.source?.thread?.channel) await deps.slackPost(env, b.source.thread.channel, { thread_ts: b.source.thread.ts, text: `Call cancelled. ${line}` }).catch(() => {});
     await logBooking(env, "canceled", b);
   } else {
-    await deps.slackPost(env, channelOf(env), { text: `:x: Call cancelled: ${p.name || p.email} (${ACCOUNTS[acct].label}). ${line}` }).catch(() => {});
+    await deps.slackPost(env, channelOf(env), { text: `:x: Call cancelled: ${p.name || p.email} (${ACCOUNTS[acct].label}). ${line}${status ? ` · ${status}` : ""}` }).catch(() => {});
   }
 }
 
@@ -333,6 +377,7 @@ async function onNoShow(env, deps, acct, p) {
   const inviteeUri = p.invitee || p.invitee_uri || "";
   const v = inviteeUri ? await env.HANDOFF_KV.get(`cal:bk:${await hash(inviteeUri)}`) : null;
   const b = v ? JSON.parse(v) : null;
+  if (b) b.status_line = await syncInstantlyStatus(env, b, "noshow").catch(() => "");
   if (b?.channel) {
     await deps.slackApi(env, "chat.update", { channel: b.channel, ts: b.ts, text: `No-show: ${b.name}`, blocks: bookingBlocks(b, deps, ":warning: Marked as no-show in Calendly") }).catch(() => {});
     await deps.slackPost(env, b.channel, { thread_ts: b.ts, text: `:warning: ${b.name} was marked as a no-show. Worth a short rebooking email from Unibox${b.reschedule_url ? ` with their reschedule link: ${b.reschedule_url}` : ""}.` }).catch(() => {});

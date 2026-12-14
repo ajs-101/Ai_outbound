@@ -45,7 +45,7 @@ import { handleCalendlyWebhook, handleCalendlyRoute, preCallBriefs } from "./cal
 import { stopSequenceFor, sequenceInfo } from "./followups.js";
 import { startSequence, stopOnLeadReply, runFollowups, followupReminders, handleFollowupAction, handleFollowupView, handleFollowupRoute } from "./followups.js";
 import { recordFeedback, learnedRulesText, runStyleReview, handleLearningAction, handleLearningView, handleLearningRoute } from "./learning.js";
-import { handleAimfoxWebhook, runLinkedin, handleLinkedinAction, handleLinkedinView, handleAimfoxLast } from "./linkedin.js";
+import { handleAimfoxWebhook, runLinkedin, handleLinkedinAction, handleLinkedinView, handleAimfoxLast, handleAimfoxReplay } from "./linkedin.js";
 
 const PODPITCH_POLL_CRON = "*/15 * * * *";   // host replies
 const PODPITCH_DIGEST_CRON = "30 12 * * *";  // 12:30 UTC = 5:30 PM PKT, new matches digest
@@ -102,8 +102,15 @@ export default {
       ctx.waitUntil(runWeeklyReport(env, { slackPost, esc }).catch((e) =>
         slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly report FAILED: ${e.message}` }).catch(() => {})));
       // Self-learning: review the week's edits and propose style rules in #outbound-edits.
-      ctx.waitUntil(runStyleReview(env, liDeps()).catch((e) =>
-        slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly style review FAILED: ${e.message}` }).catch(() => {})));
+      // Each D1 query already retries; if the whole review still fails on a network blip, try once more 60s later.
+      ctx.waitUntil(runStyleReview(env, liDeps()).catch(async (e) => {
+        if (/network|connection|reset|overloaded|timed? ?out/i.test(e.message)) {
+          await new Promise((r) => setTimeout(r, 60e3));
+          return runStyleReview(env, liDeps());
+        }
+        throw e;
+      }).catch((e) =>
+        slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly style review FAILED: ${e.message}\nRun it by hand: /learning/review?key=RUN_SECRET` }).catch(() => {})));
       return;
     }
     ctx.waitUntil(runHandoff(env).catch((e) =>
@@ -125,6 +132,7 @@ export default {
       if (url.pathname.startsWith("/calendly/")) return handleCalendlyRoute(env, url, calDeps());
       if (url.pathname === "/aimfox/webhook" && request.method === "POST") return handleAimfoxWebhook(request, env, ctx, url, liDeps());
       if (url.pathname === "/aimfox/last") return handleAimfoxLast(env, url);
+      if (url.pathname === "/aimfox/replay") return handleAimfoxReplay(env, url, liDeps());
       if (url.pathname === "/instantly/reply" && request.method === "POST") return handleInstantlyReply(request, env, ctx, url);
       if (url.pathname === "/slack/interact" && request.method === "POST") return handleSlackInteract(request, env, ctx);
       return new Response("ok");
