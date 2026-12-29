@@ -1,21 +1,8 @@
-// Self-learning feedback loop: the team's edits teach the drafts.
-//
-// 1. CAPTURE  Every Edit-then-send, Write reply and Reject on a card (email replies, LinkedIn replies,
-//             follow-ups) is saved: AI draft, what was sent, a word-level diff, campaign / brand / intent.
-//             Stored in Cloudflare D1 (binding LEARNING_DB, tables feedback / proposals / rules, see
-//             migrations/0001_learning.sql). Without that binding it falls back to KV (fb:, lp:, learn:rules).
-//             Feedback is kept 12 months.
-// 2. REVIEW   Every Monday (after the weekly report) Claude reads the week's edits and proposes rules for
-//             patterns seen in at least LEARNING_MIN_EVIDENCE edits (default 3). Each proposal is posted to
-//             #outbound-edits with Approve / Edit / Reject. Nothing changes until a person approves.
-// 3. APPLY    Approved rules live in KV  learn:rules  and are added to the drafting instructions, scoped by
-//             channel / brand / intent. They never override the hard rules (pricing, facts, shows, stop
-//             requests, brand). /learning/rules lists them and turns any of them off.
-
 const DAY = 86400e3;
 const FB_TTL = 365 * 24 * 3600;
 const PROPOSAL_TTL = 60 * 24 * 3600;
-const MAX_RULES = 20;
+const MAX_RULES_DEFAULT = 30;
+const maxRules = (env) => Math.min(Math.max(Number(env.LEARNING_MAX_RULES) || MAX_RULES_DEFAULT, 5), 60);
 const MAX_PROPOSALS = 5;
 const CLAUDE_URL = "https://api.anthropic.com/v1/messages";
 
@@ -27,15 +14,12 @@ const cfg = (env) => ({
   channel: env.SLACK_EDITS_CHANNEL || env.SLACK_REPLIES_CHANNEL,
 });
 
-/* ---------- diff ---------- */
-
 const redact = (s) => String(s || "")
   .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]")
   .replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]");
 
 const words = (s) => String(s || "").replace(/\r/g, "").split(/(\s+)/).filter((t) => t && !/^\s+$/.test(t));
 
-// Word-level diff (LCS). Returns runs of removed and added words plus simple measures.
 export function wordDiff(before, after) {
   const a = words(before).slice(0, 600);
   const b = words(after).slice(0, 600);
@@ -69,10 +53,6 @@ export function wordDiff(before, after) {
   };
 }
 
-/* ---------- 1. capture ---------- */
-
-// kind: "edit" (AI draft changed, then sent) | "write" (no AI draft, a person wrote it) | "reject"
-// channel: "email" | "linkedin" | "followup"
 export async function recordFeedback(env, { kind, channel, rec, finalText, reason, userId }) {
   try {
     if (!cfg(env).on || !rec) return;
@@ -104,11 +84,6 @@ export async function recordFeedback(env, { kind, channel, rec, finalText, reaso
   }
 }
 
-/* ---------- storage: D1 when LEARNING_DB is bound, KV otherwise ---------- */
-
-// D1 sometimes drops a query with "Network connection lost" / "object to be reset" / overloaded. Cloudflare's advice is
-// to retry, so every query goes through a wrapper that retries those errors up to 4 times (0.5s, 1s, 2s, 4s).
-// All our writes are INSERT OR REPLACE / UPDATE / DELETE by id, so running one twice is harmless.
 const TRANSIENT_D1 = /network connection lost|connection (was )?(reset|closed)|object to be reset|storage operation exceeded|overloaded|internal error|timed? ?out|try again|D1_ERROR: (?!.*(SQLITE_CONSTRAINT|no such (table|column)|syntax))/i;
 async function withRetry(fn, tries = 5) {
   let wait = 500;
@@ -260,14 +235,11 @@ async function loadFeedback(env, days) {
   return store.listFeedback(env, Date.now() - days * DAY);
 }
 
-// Summary numbers for the weekly report.
 export async function feedbackStats(env, from, to) {
   const sum = await store.feedbackSummary(env, from, to);
   const rules = await loadRules(env);
   return { ...sum, activeRules: rules.rules.length };
 }
-
-/* ---------- 3. apply: active rules ---------- */
 
 let cache = { at: 0, data: null };
 
@@ -281,14 +253,13 @@ const dropCache = () => { cache = { at: 0, data: null }; };
 
 const fits = (rule, scope) => {
   const s = rule.scope || {};
-  // Follow-ups are emails too: an email rule also applies to them.
+
   const ch = s.channel && s.channel !== "all" ? s.channel : "";
   if (ch && ch !== scope.channel && !(ch === "email" && scope.channel === "followup")) return false;
   if (s.brand && s.brand !== "all" && s.brand !== scope.brand) return false;
   return true;
 };
 
-// Text added to the drafting instructions. scope = { channel: "email" | "linkedin" | "followup", brand: "tpx" | "asie" }
 export async function learnedRulesText(env, scope) {
   try {
     if (!cfg(env).on) return "";
@@ -297,7 +268,7 @@ export async function learnedRulesText(env, scope) {
     if (!mine.length) return "";
     return `
 
-TEAM STYLE RULES (learned from how our team edits drafts, approved by a person)
+TEAM STYLE RULES (learned from our team's edits and from sales tips a person approved)
 Follow these. If one ever conflicts with a rule above about pricing, facts, podcast shows, stop requests, honesty or the brand, the rule above wins.
 ${mine.map((r) => `- ${r.text}${r.scope?.intent && r.scope.intent !== "all" ? ` (only when the intent is ${r.scope.intent})` : ""}`).join("\n")}`;
   } catch (err) {
@@ -306,9 +277,16 @@ ${mine.map((r) => `- ${r.text}${r.scope?.intent && r.scope.intent !== "all" ? ` 
   }
 }
 
-/* ---------- 2. weekly review ---------- */
-
 const HARD_RULE_CONFLICT = /(\$\s?\d|\d+\s?(usd|dollars|k\b|per month|\/mo)|price is|guarantee|ignore (the )?(rule|guidance)|unsubscribe|remove me|invent|make up|credancy|never escalate|skip approval|without approval|send automatically)/i;
+
+const STYLE_CONFLICT = /(emoji|exclamation|colon|\bdash|bullet|all caps|\bfake\b|scarcity|limited (time|spots)|only \d+ (spots|slots)|urgency|discount|free trial|case stud|testimonial|social proof|name.?drop|\bp\.s\.?|\bbold\b|\bgifs?\b|video message|voice ?note|calendar invite|send (a|the) (price|quote))/i;
+const NEGATED = /\b(never|don'?t|do not|avoid|no|without|skip|drop|remove|cut)\b/i;
+
+export const ruleConflict = (text, fromSource = false) => (HARD_RULE_CONFLICT.test(text) ? "touches a hard rule (pricing, facts, stop requests, approval)"
+  : fromSource && STYLE_CONFLICT.test(text) && !NEGATED.test(text) ? "goes against our copy rules (no emojis, colons, dashes, fake urgency or unproven claims)" : "");
+export const learningDb = (env) => db(env);
+
+export async function activeRules(env) { return (await loadRules(env, true)).rules || []; }
 
 function reviewPrompt(minEvidence, existing) {
   return `You review how a sales team edits AI-written replies before sending them, and propose style rules so future drafts need fewer edits.
@@ -366,9 +344,13 @@ function proposalBlocks(p, items, deps, status) {
   const sc = p.scope || {};
   const scope = [sc.channel && sc.channel !== "all" ? sc.channel : "all channels", sc.brand && sc.brand !== "all" ? sc.brand.toUpperCase() : "both brands", sc.intent && sc.intent !== "all" ? `intent ${sc.intent}` : "all intents"].join(" · ");
   const ex = p.evidence_ids.map((id) => items.find((x) => x.id === id)).filter(Boolean).slice(0, 2);
+  const src = sc.src;
   const blocks = [
-    section(`*Proposed rule* (${p.evidence_ids.length} edits · ${esc(scope)})${p.replaces ? ` · replaces \`${esc(p.replaces)}\`` : ""}\n>${esc(p.rule)}\n_${esc(p.why || "")}_`),
+    section(src
+      ? `*Tip from ${esc(src.creator || "a video")}* (${esc(scope)})\n>${esc(p.rule)}\n_${esc(p.why || "")}_`
+      : `*Proposed rule* (${p.evidence_ids.length} edits · ${esc(scope)})${p.replaces ? ` · replaces \`${esc(p.replaces)}\`` : ""}\n>${esc(p.rule)}\n_${esc(p.why || "")}_`),
   ];
+  if (src?.url) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `From <${src.url}|${esc(String(src.title || "the video").slice(0, 120))}>` }] });
   for (const x of ex) {
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `*AI:* ${esc(x.ai_draft.replace(/\s+/g, " ").slice(0, 260))}\n*Sent:* ${esc(x.final.replace(/\s+/g, " ").slice(0, 260))}` }] });
   }
@@ -445,7 +427,30 @@ export async function runStyleReview(env, deps, opts = {}) {
   return out;
 }
 
-/* ---------- approve / edit / reject buttons ---------- */
+export async function proposeTips(env, deps, tips, source, channel) {
+  const out = { posted: [], dropped: [] };
+  for (const t of (tips || []).slice(0, 5)) {
+    const rule = String(t.rule || "").replace(/\s+/g, " ").trim().slice(0, 240);
+    if (!rule) continue;
+    const why = ruleConflict(rule, true);
+    if (why) { out.dropped.push({ rule, why }); continue; }
+    const p = {
+      id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
+      rule, why: String(t.why || "").slice(0, 200), evidence_ids: [],
+      scope: {
+        channel: ["email", "linkedin", "followup"].includes(t.channel) ? t.channel : "all",
+        brand: "all", intent: "all",
+        src: { creator: String(source.creator || "").slice(0, 60), title: String(source.title || "").slice(0, 160), url: String(source.url || "").slice(0, 300) },
+      },
+      replaces: "", status: "proposed", created_at: Date.now(),
+    };
+    const msg = await deps.slackPost(env, channel || cfg(env).channel, { text: `Tip: ${rule}`, blocks: proposalBlocks(p, [], deps) });
+    p.channel = msg.channel; p.ts = msg.ts;
+    await store.putProposal(env, p);
+    out.posted.push(rule);
+  }
+  return out;
+}
 
 async function decide(env, deps, id, userId, decision, editedText) {
   const p = await store.getProposal(env, id);
@@ -455,9 +460,10 @@ async function decide(env, deps, id, userId, decision, editedText) {
   p.decided_by = userId; p.decided_at = Date.now();
   if (editedText) p.rule = editedText.slice(0, 240);
   if (p.status === "approved") {
-    if (HARD_RULE_CONFLICT.test(p.rule)) return "Not approved: the rule touches a hard rule (pricing, facts, stop requests or approval).";
+    const conflict = ruleConflict(p.rule, Boolean(p.scope?.src));
+    if (conflict) return `Not approved: the rule ${conflict}.`;
     const data = await loadRules(env, true);
-    if (data.rules.filter((r) => r.id !== p.replaces).length >= MAX_RULES) return `Not approved: ${MAX_RULES} rules are already active. Turn one off first (/learning/rules).`;
+    if (data.rules.filter((r) => r.id !== p.replaces).length >= maxRules(env)) return `Not approved: ${maxRules(env)} rules are already active. Turn one off first (/learning/rules).`;
     await store.addRule(env, { id: p.id, text: p.rule, scope: p.scope, approved_by: userId, approved_at: Date.now(), evidence: p.evidence_ids.length, edited: Boolean(editedText) }, p.replaces);
     dropCache();
   }
@@ -495,19 +501,12 @@ export async function handleLearningView(env, ctx, deps, payload, userId) {
   const view = payload.view || {};
   const text = String(view.state?.values?.rule?.text?.value || "").trim();
   if (!text) return Response.json({ response_action: "errors", errors: { rule: "The rule cannot be empty." } });
-  if (HARD_RULE_CONFLICT.test(text)) return Response.json({ response_action: "errors", errors: { rule: "Rules can't touch pricing, facts, stop requests or approval." } });
+  if (ruleConflict(text)) return Response.json({ response_action: "errors", errors: { rule: `This rule ${ruleConflict(text)}.` } });
   const msg = await decide(env, deps, view.private_metadata, userId, "approve", text);
   if (msg) return Response.json({ response_action: "errors", errors: { rule: msg } });
   return Response.json({ response_action: "clear" });
 }
 
-/* ---------- manual links ---------- */
-
-// /learning/rules?key=K                 active rules (JSON)
-// /learning/rules?key=K&disable=<id>    turn one rule off
-// /learning/review?key=K[&dry=1][&days=7]   run the weekly review now
-// /learning/feedback?key=K[&days=7]     captured edits (summary)
-// /learning/migrate?key=K               one-time copy of KV learning data (fb:, learn:rules, lp:) into D1
 export async function handleLearningRoute(env, url, deps) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   try {
@@ -555,7 +554,6 @@ export async function handleLearningRoute(env, url, deps) {
   }
 }
 
-// The JSON object inside a model answer (tolerates ```json fences or a sentence around it).
 function parseJsonAnswer(text) {
   const t = String(text || "").replace(/```(?:json)?/gi, "");
   const start = t.indexOf("{"), end = t.lastIndexOf("}");

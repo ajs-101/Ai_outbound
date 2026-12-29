@@ -1,39 +1,3 @@
-// TPX outbound worker (Cloudflare Workers, JavaScript)
-//
-// 1. LinkedIn handoff (cron, daily 05:00 UTC + manual /run):
-//    Instantly leads that finished a sequence with no reply -> Aimfox campaign targets.
-// 2. Slack reply approval:
-//    Instantly reply_received webhook -> Claude drafts a reply -> Slack card with
-//    [Approve & send] [Edit] [Reject] -> on approval the worker sends it via the Instantly API
-//    from the same inbox, in the same thread. Nothing is ever sent without a click.
-// 4. PodPitch client updates (cron every 15 min + daily digest): host replies and new matches
-//    from PodPitch -> #podpitch-clients-updates. Read-only PodPitch login (secret PODPITCH_OAUTH).
-// 3. Lead research (ON HOLD; needs the REPLY_QUEUE binding, Workers Paid): before drafting, reads the lead's
-//    website and runs an AI visibility check (Claude web search). One website detail may be used
-//    in the draft; the visibility result is shown on the Slack card only.
-//
-// Routes
-//   GET  /                       health check
-//   GET  /run?key=RUN_SECRET     manual LinkedIn handoff (&dry=1 to preview)
-//   GET  /aimfox/campaigns?key=RUN_SECRET   all Instantly + Aimfox campaign IDs and the current mapping
-//   POST /instantly/reply?key=INSTANTLY_WEBHOOK_SECRET   Instantly webhook (event: reply_received)
-//   POST /slack/interact         Slack interactivity (buttons + modals)
-//   GET  /podpitch/run?key=RUN_SECRET[&dry=1][&since_hours=48]   PodPitch host replies now
-//   GET  /podpitch/digest?key=RUN_SECRET[&dry=1]                 PodPitch new-matches digest now
-//
-// Secrets (npx wrangler secret put NAME):
-//   INSTANTLY_API_KEY, AIMFOX_API_KEY, RUN_SECRET, SLACK_WEBHOOK_URL,
-//   ANTHROPIC_API_KEY, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, INSTANTLY_WEBHOOK_SECRET
-// Vars (wrangler.jsonc): CAMPAIGN_MAP, CLAUDE_MODEL, CALENDLY_URL, SLACK_APPROVERS,
-//   SLACK_REPLIES_CHANNEL, SLACK_ESCALATIONS_CHANNEL, SLACK_EDITS_CHANNEL, PODPITCH_MCP_URL,
-//   QUERY_MODEL, RESEARCH_ENABLED ("true"/"false"), RESEARCH_MODEL (optional)
-// Secrets also: PODPITCH_OAUTH (PodPitch login for client updates); PODPITCH_API_KEY optional
-// KV: HANDOFF_KV (handoff done-markers, lead threads, research cache; drafts from before v2)
-// Durable Objects: DRAFTS (reply drafts, strongly consistent), PP_AUTH (PodPitch login)
-// Queue: REPLY_QUEUE (producer + consumer "tpx-replies"); without it replies run inline as before
-// 5. LinkedIn replies (linkedin.js): Aimfox "New Reply" webhook -> POST /aimfox/webhook?key=AIMFOX_WEBHOOK_SECRET
-//    -> LinkedIn-style draft -> card in SLACK_LINKEDIN_CHANNEL -> Approve sends it through Aimfox.
-
 import { buildSystemPrompt, buildLinkedinPrompt, cleanCalendlyLinks, calendlyFor, brandFor, brandByKey } from "./prompt.js";
 export { PodpitchAuth } from "./podpitch-auth.js";
 export { DraftStore } from "./draft-store.js";
@@ -42,38 +6,44 @@ import { researchLead, shouldResearch } from "./research.js";
 import { runPodpitchUpdates, runPodpitchDigest, runPodpitchTest } from "./podpitch-updates.js";
 import { runWeeklyReport, logDraft, logHandoff, logPodpitch, handleReportPage } from "./weekly-report.js";
 import { handleCalendlyWebhook, handleCalendlyRoute, preCallBriefs } from "./calendly.js";
-import { stopSequenceFor, sequenceInfo } from "./followups.js";
+import { stopSequenceFor, sequenceInfo, cleanStyle, styleIssues } from "./followups.js";
+import { handleMcp } from "./mcp.js";
+import { emailGreet, greetingLine, applyGreeting, humanIssues, markSent } from "./greeting.js";
+import { runDailyReport, handleDailyReportRoute } from "./daily-report.js";
+import { handleDraftCommand, handleDraftView, handleDraftAction, handlePlaybookExport } from "./drafter.js";
+import { runCoach, processCoachItem, handleCoachCommand, handleCoachRoute } from "./coach.js";
 import { startSequence, stopOnLeadReply, runFollowups, followupReminders, handleFollowupAction, handleFollowupView, handleFollowupRoute } from "./followups.js";
 import { recordFeedback, learnedRulesText, runStyleReview, handleLearningAction, handleLearningView, handleLearningRoute } from "./learning.js";
 import { handleAimfoxWebhook, runLinkedin, handleLinkedinAction, handleLinkedinView, handleAimfoxLast, handleAimfoxReplay } from "./linkedin.js";
 
-const PODPITCH_POLL_CRON = "*/15 * * * *";   // host replies
-const PODPITCH_DIGEST_CRON = "30 12 * * *";  // 12:30 UTC = 5:30 PM PKT, new matches digest
-const WEEKLY_REPORT_CRON = "12 4 * * 1";     // Monday 04:12 UTC = 9:12 AM PKT, weekly report
-const FOLLOWUP_CRON = "7 13 * * *";          // 13:07 UTC = 6:07 PM PKT, daily follow-up batch (weekends skipped in code)
+const PODPITCH_POLL_CRON = "*/15 * * * *";
+const PODPITCH_DIGEST_CRON = "30 12 * * *";
+const WEEKLY_REPORT_CRON = "12 4 * * 1";
+const FOLLOWUP_CRON = "7 13 * * *";
+const DAILY_REPORT_CRON = "7 4 * * *";
 
 const INSTANTLY_BASE = "https://api.instantly.ai/api/v2";
 const AIMFOX_BASE = "https://api.aimfox.com/api/v3";
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const SLACK_API = "https://slack.com/api";
 
-const AIMFOX_DELAY_MS = 1100;      // Aimfox: 60 requests/minute
-const AIMFOX_BATCH = 25;           // profiles per Aimfox request
-const PAGE_SIZE = 100;             // Instantly leads/list max page size
-const MAX_PER_RUN = 300;           // LinkedIn handoff safety cap per run
-const DRAFT_TTL_SECONDS = 7 * 24 * 3600;   // drafts kept 7 days in KV
-const LEAD_THREAD_TTL_SECONDS = 180 * 24 * 3600; // one Slack thread per lead, remembered 180 days
-const DRAFT_EXPIRY_MS = 48 * 3600 * 1000;  // approve buttons stop working after 48h
-const SLACK_MAX_AGE_SECONDS = 300;         // reject Slack requests older than 5 minutes (replay protection)
-const CLAUDE_RETRY_DELAYS_MS = [2000, 5000]; // 2 retries; total stays inside the ~30s background limit
+const AIMFOX_DELAY_MS = 1100;
+const AIMFOX_BATCH = 25;
+const PAGE_SIZE = 100;
+const MAX_PER_RUN = 300;
+const DRAFT_TTL_SECONDS = 7 * 24 * 3600;
+const LEAD_THREAD_TTL_SECONDS = 180 * 24 * 3600;
+const DRAFT_EXPIRY_MS = 48 * 3600 * 1000;
+const SLACK_MAX_AGE_SECONDS = 300;
+const CLAUDE_RETRY_DELAYS_MS = [2000, 5000];
 
 export default {
-  // Queue consumer: each message is one Instantly reply (or a Slack "Retry draft").
-  // runDraft never throws (it posts a failure card with a Retry button), so every message is acked.
+
   async queue(batch, env) {
     for (const msg of batch.messages) {
       const { event, colo, retriedBy, kind, id, payload } = msg.body || {};
       if (kind === "linkedin") await runLinkedin(env, liDeps(), id, payload);
+      else if (kind === "coach") await processCoachItem(env, coachDeps(), msg.body.item);
       else if (event?.email_id) await runDraft(env, event, colo || "queue", retriedBy);
       msg.ack();
     }
@@ -82,10 +52,17 @@ export default {
   async scheduled(event, env, ctx) {
     if (event.cron === PODPITCH_POLL_CRON) {
       ctx.waitUntil(runPodpitchUpdates(env, { slackPost }).then((r) => logPodpitch(env, "replies", r)).catch((e) => podpitchAlert(env, "updates", e)));
-      // Same 15-minute tick: close cards whose lead was already answered in Unibox.
+
       ctx.waitUntil(sweepAnswered(env).catch((e) => console.error(`Answered sweep failed: ${e.message}`)));
       ctx.waitUntil(followupReminders(env, fuDeps()).catch((e) => console.error(`Follow-up reminders failed: ${e.message}`)));
+
+      ctx.waitUntil(runFollowups(env, fuDeps(), { tick: true, discover: new Date().getUTCMinutes() < 15 }).then((r) => {
+        if (r.errors?.length) console.warn(`Follow-up tick errors: ${r.errors.join("; ")}`);
+      }).catch((e) => console.error(`Follow-up tick failed: ${e.message}`)));
       ctx.waitUntil(preCallBriefs(env, calDeps()).catch((e) => console.error(`Pre-call briefs failed: ${e.message}`)));
+
+      ctx.waitUntil(runCoach(env).then((r) => { if (r.errors?.length) console.warn(`Coach errors: ${r.errors.join("; ")}`); })
+        .catch((e) => console.error(`Coach check failed: ${e.message}`)));
       return;
     }
     if (event.cron === PODPITCH_DIGEST_CRON) {
@@ -98,11 +75,16 @@ export default {
       }).catch((e) => slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Follow-up batch FAILED: ${e.message}` }).catch(() => {})));
       return;
     }
+    if (event.cron === DAILY_REPORT_CRON) {
+      if (new Date().getUTCDay() === 0) return;
+      ctx.waitUntil(runDailyReport(env, { slackPost, esc }).catch((e) =>
+        slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Daily report FAILED: ${e.message}\nRun it by hand: /report/daily?key=RUN_SECRET` }).catch(() => {})));
+      return;
+    }
     if (event.cron === WEEKLY_REPORT_CRON) {
       ctx.waitUntil(runWeeklyReport(env, { slackPost, esc }).catch((e) =>
         slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, { text: `Weekly report FAILED: ${e.message}` }).catch(() => {})));
-      // Self-learning: review the week's edits and propose style rules in #outbound-edits.
-      // Each D1 query already retries; if the whole review still fails on a network blip, try once more 60s later.
+
       ctx.waitUntil(runStyleReview(env, liDeps()).catch(async (e) => {
         if (/network|connection|reset|overloaded|timed? ?out/i.test(e.message)) {
           await new Promise((r) => setTimeout(r, 60e3));
@@ -125,9 +107,14 @@ export default {
       if (url.pathname === "/podpitch/run" || url.pathname === "/podpitch/digest" || url.pathname === "/podpitch/test") return handlePodpitchRun(env, url);
       if (url.pathname === "/drafts/sweep") return handleSweepRun(env, url);
       if (url.pathname === "/report/weekly") return handleReportRun(env, url);
+      if (url.pathname === "/report/daily") return handleDailyReportRoute(env, url, { slackPost, esc });
       if (url.pathname.startsWith("/r/")) return handleReportPage(env, url.pathname.slice(3));
       if (url.pathname.startsWith("/followups/")) return handleFollowupRoute(env, url, fuDeps());
+      if (url.pathname.startsWith("/mcp/")) return handleMcp(request, env, url.pathname.slice(5).replace(/\/$/, ""));
+      if (url.pathname === "/learning/export") return handlePlaybookExport(env, url);
       if (url.pathname.startsWith("/learning/")) return handleLearningRoute(env, url, liDeps());
+      if (url.pathname.startsWith("/coach/")) return handleCoachRoute(env, url, coachDeps());
+      if (url.pathname === "/slack/command" && request.method === "POST") return handleSlackCommand(request, env, ctx);
       if (url.pathname === "/calendly/webhook" && request.method === "POST") return handleCalendlyWebhook(request, env, ctx, url, calDeps());
       if (url.pathname.startsWith("/calendly/")) return handleCalendlyRoute(env, url, calDeps());
       if (url.pathname === "/aimfox/webhook" && request.method === "POST") return handleAimfoxWebhook(request, env, ctx, url, liDeps());
@@ -143,10 +130,6 @@ export default {
   },
 };
 
-/* =========================================================================
- * PODPITCH CLIENT UPDATES (manual run + failure alert)
- * ========================================================================= */
-
 async function handlePodpitchRun(env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   const opts = { dry: url.searchParams.get("dry") === "1", sinceHours: Number(url.searchParams.get("since_hours") || 0) };
@@ -159,14 +142,9 @@ async function handlePodpitchRun(env, url) {
   }
 }
 
-// Alerts in #outbound-escalations, without spam:
-//  * login problems: right away (a person must run podpitch-login.mjs again)
-//  * temporary problems (PodPitch slow or down): only after 3 failed runs in a row (~45 min)
-//  * at most one alert per 6 hours
 async function podpitchAlert(env, what, err) {
   console.error(`PodPitch ${what} failed: ${err.message}`);
-  // Only a real login failure needs a person. "Network connection lost (step: login token)" is a passing
-  // network blip during the token step: it retries by itself, so it waits for 3 failures like other blips.
+
   const login = /login expired|invalid_grant|PODPITCH_OAUTH|\b401\b|unauthorized/i.test(err.message) &&
     !/network connection lost|timed out|fetch failed|ECONNRESET|\b5\d\d\b/i.test(err.message);
   const fails = Number((await env.HANDOFF_KV.get("pp:fails")) || 0) + 1;
@@ -183,10 +161,6 @@ async function podpitchAlert(env, what, err) {
   }).catch(() => {});
 }
 
-/* =========================================================================
- * 1. LINKEDIN HANDOFF -> Aimfox  (report in #aimfox-updates)
- * ========================================================================= */
-
 async function handleRun(request, env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   try {
@@ -197,9 +171,6 @@ async function handleRun(request, env, url) {
   }
 }
 
-// CAMPAIGN_MAP keys are either an Instantly campaign ID or words from the campaign NAME
-// (e.g. "Finance Campaign" matches "Finance Campaign 11/19/26" and next month's "Finance Campaign 12/10/26").
-// Name keys survive campaigns being re-created; IDs break when a campaign is deleted.
 async function resolveCampaignMap(env) {
   const map = JSON.parse(env.CAMPAIGN_MAP || "{}");
   const pairs = [];
@@ -209,7 +180,7 @@ async function resolveCampaignMap(env) {
     const all = await listInstantlyCampaigns(env);
     for (const [words, aimfox] of nameKeys) {
       const re = new RegExp(`\\b${words.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
-      const hits = all.filter((c) => re.test(c.name) && c.status !== 0);   // not drafts
+      const hits = all.filter((c) => re.test(c.name) && c.status !== 0);
       if (!hits.length) pairs.push([`name:${words}`, aimfox, `No Instantly campaign name contains "${words}".`]);
       for (const c of hits) if (!pairs.some(([id]) => id === c.id)) pairs.push([c.id, aimfox, ""]);
     }
@@ -266,7 +237,7 @@ async function runHandoff(env, dryRun = false) {
           camp.noLinkedIn.push(leadLabel(lead));
           continue;
         }
-        // Same person in two campaigns: add the LinkedIn profile to Aimfox only once.
+
         if (queue.some((q) => q.profileUrl === profileUrl) || (await env.HANDOFF_KV.get(`doneurl:${profileUrl}`))) {
           summary.alreadyDone++; camp.alreadyDone++; continue;
         }
@@ -280,7 +251,7 @@ async function runHandoff(env, dryRun = false) {
     } while (cursor && summary.moved + queue.length < MAX_PER_RUN);
     if (queue.length) await flushHandoff(env, aimfoxCampaign, queue, summary, camp, dryRun);
     } catch (err) {
-      // One broken mapping (e.g. a deleted Instantly campaign) must not stop the other campaigns.
+
       camp.error = /Campaign not found|404/i.test(err.message)
         ? `Instantly campaign ${instantlyCampaign} not found (deleted or replaced?). Update CAMPAIGN_MAP in wrangler.jsonc.`
         : err.message.slice(0, 300);
@@ -347,7 +318,6 @@ async function flushHandoff(env, aimfoxCampaign, batch, summary, camp, dryRun) {
   await sleep(AIMFOX_DELAY_MS);
 }
 
-// Daily report: totals, then per campaign who moved to LinkedIn, who failed and who has no LinkedIn URL.
 async function postHandoffReport(env, s) {
   const title = `*LinkedIn handoff${s.dryRun ? " (dry run, nothing sent to Aimfox)" : ""}*: ` +
     `${s.moved} ${s.dryRun ? "would move" : "moved"} to Aimfox · ${s.failed} failed · ${s.skippedNoLinkedIn} no LinkedIn · ${s.alreadyDone} already done`;
@@ -369,7 +339,6 @@ async function postHandoffReport(env, s) {
   await aimfoxPost(env, text, blocks.slice(0, 48));
 }
 
-// Posts to #aimfox-updates with the bot; falls back to the old webhook if the channel var is missing.
 async function aimfoxPost(env, text, blocks) {
   if (env.SLACK_AIMFOX_CHANNEL && env.SLACK_BOT_TOKEN) {
     try {
@@ -392,8 +361,6 @@ async function instantlyCampaignName(env, id) {
   }
 }
 
-// Lists Aimfox campaigns with the worker's AIMFOX_API_KEY. Aimfox has had list endpoints under v2 and v3,
-// so each known shape is tried; the first that answers wins.
 async function listAimfoxCampaigns(env) {
   const tries = [
     { url: "https://api.aimfox.com/api/v2/campaigns", method: "GET" },
@@ -433,7 +400,6 @@ async function aimfoxCampaignNames(env) {
   return Object.fromEntries(campaigns.filter((c) => c.id).map((c) => [c.id, c.name]));
 }
 
-// GET /aimfox/campaigns?key=RUN_SECRET : every Instantly + Aimfox campaign with its ID, and what is mapped now.
 async function handleCampaignList(env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   const STATUS = { 0: "draft", 1: "active", 2: "paused", 3: "completed", 4: "running subsequences" };
@@ -477,10 +443,6 @@ function cleanLinkedIn(raw) {
   }
 }
 
-/* =========================================================================
- * 2a. INSTANTLY WEBHOOK -> CLAUDE DRAFT -> SLACK CARD
- * ========================================================================= */
-
 async function handleInstantlyReply(request, env, ctx, url) {
   if (url.searchParams.get("key") !== env.INSTANTLY_WEBHOOK_SECRET) {
     return new Response("unauthorized", { status: 401 });
@@ -490,22 +452,16 @@ async function handleInstantlyReply(request, env, ctx, url) {
     return new Response("ignored");
   }
 
-  // Dedupe: Instantly can retry a webhook; one email_id = one Slack card.
   if (!(await claimDraft(env, event.email_id))) return new Response("duplicate");
 
-  // The lead wrote: any follow-up sequence for them stops right away.
   if (event.lead_email) ctx.waitUntil(stopOnLeadReply(env, fuDeps(), event.lead_email));
 
-  // Which Cloudflare data centre ran this (helps diagnose region blocks such as Claude 403)
   const colo = request.cf?.colo || "?";
 
-  // Answer Instantly right away; research + drafting run in the background.
   await startDraft(env, ctx, event, colo);
   return new Response("accepted");
 }
 
-// With the queue (Workers Paid) the job has minutes to finish and research runs.
-// Without it we fall back to the old ~30s background run and research is skipped.
 async function startDraft(env, ctx, event, colo, retriedBy) {
   if (env.REPLY_QUEUE) {
     try {
@@ -518,14 +474,13 @@ async function startDraft(env, ctx, event, colo, retriedBy) {
   ctx.waitUntil(runDraft(env, event, colo, retriedBy, { inline: true }));
 }
 
-// Drafts a reply; on failure keeps the event so the team can press "Retry draft" in Slack.
 async function runDraft(env, event, colo, retriedBy, opts = {}) {
   try {
     await processReply(env, event, opts);
     await env.HANDOFF_KV.delete(`failed:${event.email_id}`);
   } catch (err) {
     console.error(`Draft failed (colo ${colo}): ${err.message}`);
-    // The card is already in Slack and its draft is saved: keep it so its buttons still work.
+
     const saved = await loadDraft(env, event.email_id).catch(() => null);
     if (saved && saved.status !== "processing") {
       console.warn(`Error came after the card was posted for ${event.email_id}; card kept`);
@@ -552,31 +507,33 @@ async function processReply(env, event, opts = {}) {
   const senderFirst = senderFirstName(event.email_account);
   const leadName = [event.firstName, event.lastName].filter(Boolean).join(" ") || event.lead_email;
 
-  // Lead research (queue only: it can take 20-60s) and PodPitch run side by side. Neither is fatal.
   const doResearch = env.RESEARCH_ENABLED !== "false" && !opts.inline && shouldResearch(latest);
-  const [pod, research] = await Promise.all([
+  const [pod, research, greet] = await Promise.all([
     isPodcastThread(event) ? findPodcastCandidates(env, event, latest) : Promise.resolve(null),
     doResearch ? researchLead(env, event, latest).catch((e) => ({ error: e.message })) : Promise.resolve(null),
+    emailGreet(env, event).catch((e) => ({ greet: true, why: `first reply (${e.message})` })),
   ]);
   if (pod?.error) console.warn(`PodPitch: ${pod.error}`);
   if (research?.error) console.warn(`Research: ${research.error}`);
 
-  const ai = await draftWithClaude(env, event, latest, senderFirst, pod?.candidates || [], research);
+  const ai = await draftWithClaude(env, event, latest, senderFirst, pod?.candidates || [], research, greet);
+  if (ai.draft) ai.draft = applyGreeting(ai.draft, greet, event.firstName, "email");
 
-  // Keep only shows that really came back from PodPitch (never invented ones).
   const podcasts = pickRealShows(ai.podcasts, pod?.candidates || []);
-  // Make sure each pick has an Apple / Spotify link (read-only details lookup if search had none).
+
   if (podcasts.length) await addListenLinks(env, podcasts, pod?.session);
 
-  // Safety net: check the draft against our hard rules.
-  const warnings = ai.action === "DRAFT" ? lintDraft(ai.draft, podcasts.length) : [];
+  if (ai.action === "DRAFT" && ai.draft && !podcasts.length) ai.draft = cleanStyle(ai.draft);
+  const warnings = ai.action === "DRAFT"
+    ? [...new Set([...lintDraft(ai.draft, podcasts.length), ...humanIssues(ai.draft), ...(podcasts.length ? [] : styleIssues(ai.draft).filter((w) => !/words/.test(w)))])]
+    : [];
   if (ai.action === "DRAFT" && podcasts.length) {
     const missing = podcasts.filter((p) => !findShow(ai.draft, p));
     if (missing.length) warnings.push(`draft does not mention: ${missing.map((p) => p.name).join(", ")}`);
   }
   const invented = (ai.podcasts || []).map((c) => String(c?.name || "")).filter((n) => n && !podcasts.some((p) => p.name.toLowerCase() === n.toLowerCase()));
   if (ai.action === "DRAFT" && invented.length) warnings.push(`show not from PodPitch, remove it: ${invented.join(", ")}`);
-  // Hard stop: a draft that names podcasts PodPitch did not return must never be one-click sendable.
+
   const listsShows = /(a few|some|couple of|\d)\s+(shows|podcasts)|(shows|podcasts)\s+(we'?d|we would|i'?d|to)\s+(look at|suggest|recommend|pitch)/i.test(ai.draft || "");
   if (ai.action === "DRAFT" && (invented.length || (!podcasts.length && listsShows))) {
     ai.action = "ESCALATE";
@@ -635,8 +592,6 @@ async function processReply(env, event, opts = {}) {
     created_at: Date.now(),
   };
 
-  // One Slack thread per lead: the first card starts it, every later reply from the
-  // same lead (any campaign) is posted inside it, so the whole conversation stays together.
   const naturalChannel = ai.action === "ESCALATE" ? env.SLACK_ESCALATIONS_CHANNEL : env.SLACK_REPLIES_CHANNEL;
   const leadKey = `lead:${String(event.lead_email || "").toLowerCase()}`;
   const existing = event.lead_email ? JSON.parse((await env.HANDOFF_KV.get(leadKey)) || "null") : null;
@@ -649,7 +604,7 @@ async function processReply(env, event, opts = {}) {
   let threadTs;
   if (existing?.channel && existing?.ts) {
     try {
-      // reply_broadcast also shows it in the channel so nobody misses a new reply
+
       msg = await slackPost(env, existing.channel, { ...card, thread_ts: existing.ts, reply_broadcast: true });
       threadTs = existing.ts;
     } catch (err) {
@@ -660,8 +615,7 @@ async function processReply(env, event, opts = {}) {
     msg = await slackPost(env, naturalChannel, card);
     threadTs = msg.ts;
   }
-  // Save the draft the moment the card exists, so its buttons work at once,
-  // even if a later step here (thread bookkeeping, escalation ping) fails.
+
   record.channel = msg.channel;
   record.ts = msg.ts;
   record.thread_ts = threadTs;
@@ -671,9 +625,9 @@ async function processReply(env, event, opts = {}) {
     await env.HANDOFF_KV.put(leadKey, JSON.stringify({ channel: msg.channel, ts: msg.ts, started: Date.now() }),
       { expirationTtl: LEAD_THREAD_TTL_SECONDS });
   } else {
-    // Keep the lead's thread alive while the conversation continues
+
     await env.HANDOFF_KV.put(leadKey, JSON.stringify(existing), { expirationTtl: LEAD_THREAD_TTL_SECONDS });
-    // An escalation inside a thread that lives in #tpx-outbound-replies still pings #outbound-escalations
+
     if (ai.action === "ESCALATE" && existing.channel !== env.SLACK_ESCALATIONS_CHANNEL && env.SLACK_ESCALATIONS_CHANNEL) {
       const link = await permalink(env, msg.channel, msg.ts);
       await slackPost(env, env.SLACK_ESCALATIONS_CHANNEL, {
@@ -712,9 +666,6 @@ function pickRealShows(chosen, candidates) {
   return out;
 }
 
-// The ways a show may be written in the draft: the text Claude says it used, the full name,
-// the title before a colon or dash ("This Is Getting Old: Moving Towards..." -> "This Is Getting Old"),
-// and the name without a trailing "Podcast" / "with Dr. X". Longest first so the fullest match wins.
 function showAliases(name, draftName) {
   const n = String(name || "").trim();
   const list = [String(draftName || "").trim(), n, n.split(/\s*[:|–—]\s*|\s+-\s+/)[0],
@@ -722,7 +673,6 @@ function showAliases(name, draftName) {
   return [...new Set(list.map((x) => x.trim()).filter((x) => x.length >= 4))].sort((a, b) => b.length - a.length);
 }
 
-// Finds where a show is named in a text (case-insensitive). Returns {index, text} or null.
 function findShow(text, show) {
   const low = String(text).toLowerCase();
   for (const a of (show.aliases?.length ? show.aliases : [show.name])) {
@@ -743,7 +693,6 @@ function candidatesText(candidates, podcastThread = false) {
   return `\n\nPODCAST CANDIDATES (real shows from PodPitch; you may only name shows from this list):\n${lines.join("\n")}`;
 }
 
-// Only the website facts go to the drafter. The AI visibility result stays on the card.
 function researchText(r) {
   if (!r || (!r.firm_summary && !r.personal_hook && !r.pain_points?.length)) return "";
   const pains = (r.pain_points || []).map((p, i) => `${i + 1}. ${p.pain} (seen on: ${p.source}: ${p.evidence}). Natural angle: ${p.angle}` +
@@ -759,7 +708,7 @@ function researchText(r) {
     `Likely pain points:\n${pains || "none found"}${ai}`;
 }
 
-async function draftWithClaude(env, event, latest, senderFirst, candidates = [], research = null) {
+async function draftWithClaude(env, event, latest, senderFirst, candidates = [], research = null, greet = null) {
   if (!env.CLAUDE_MODEL) throw new Error("CLAUDE_MODEL var is not set");
   const userContent =
 `Draft a reply to this prospect email.
@@ -781,7 +730,7 @@ LATEST MESSAGE FROM THE PROSPECT:
 ${latest}
 
 FULL THREAD (newest first, includes our earlier emails):
-${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesText(candidates, isPodcastThread(event))}`;
+${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesText(candidates, isPodcastThread(event))}${greet ? greetingLine(greet, event.firstName) : ""}`;
 
   const learned = await learnedRulesText(env, { channel: "email", brand: brandFor(env, event).key });
   const body = JSON.stringify({
@@ -791,7 +740,6 @@ ${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesT
     messages: [{ role: "user", content: userContent }],
   });
 
-  // Retry temporary failures: 403 (region block on one route), 429 (rate limit), 5xx / 529 (overloaded).
   let res;
   let lastErr = "";
   for (let attempt = 0; attempt < CLAUDE_RETRY_DELAYS_MS.length + 1; attempt++) {
@@ -815,7 +763,6 @@ ${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesT
   const text = (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
   if (extractJson(text)) return parseModelJson(text);
 
-  // Newer models sometimes answer in prose or run long. Ask once more for the JSON only.
   console.warn(`Draft not JSON (stop: ${data.stop_reason}); asking again`);
   const again = await fetch(ANTHROPIC_URL, {
     method: "POST",
@@ -834,7 +781,6 @@ ${(event.reply_text || "").slice(0, 6000)}${researchText(research)}${candidatesT
   return parseModelJson((d2.content || []).filter((c) => c.type === "text").map((c) => c.text).join(""));
 }
 
-// Pulls the JSON object out of the model's answer, even with ```json fences or a sentence around it.
 export function extractJson(text) {
   const t = String(text || "").replace(/```(?:json)?/gi, "");
   const start = t.indexOf("{");
@@ -859,10 +805,9 @@ function parseModelJson(text) {
   };
 }
 
-// Strip the quoted thread so reviewers see only what the prospect just wrote.
 function latestMessage(text) {
   let src = String(text).replace(/\r/g, "");
-  // Quoted history that arrives on the same line: "... alone  > On Oct 21, 2026, at 8:24 AM, Angela <a@b.co> wrote: > ..."
+
   const inline = src.search(/\s>?\s*On\s[^\n]{0,40}\d[^\n]{0,160}?\bwrote:/);
   if (inline > 0) src = src.slice(0, inline);
   const lines = src.split("\n");
@@ -871,7 +816,7 @@ function latestMessage(text) {
     const line = lines[i];
     if (/^\s*>/.test(line)) break;
     if (/^\s*On .+wrote:\s*$/i.test(line)) break;
-    // "On Thu, Oct 15, 2026 at 9:45 AM Jane <jane@x.co>" + "wrote:" on the next line(s)
+
     if (/^\s*On\s.+\d/.test(line) && /^\s*(.*\s)?wrote:\s*$/i.test(lines.slice(i + 1, i + 3).join(" "))) break;
     if (/^\s*wrote:\s*$/i.test(line)) break;
     if (/^\s*-{2,}\s*Original Message/i.test(line)) break;
@@ -908,10 +853,6 @@ function lintDraft(draft, showCount = 0) {
   return w;
 }
 
-/* =========================================================================
- * 2b. SLACK INTERACTIVITY (buttons + modals)
- * ========================================================================= */
-
 async function handleSlackInteract(request, env, ctx) {
   const raw = await request.text();
   if (!(await verifySlack(request, raw, env.SLACK_SIGNING_SECRET))) {
@@ -922,7 +863,9 @@ async function handleSlackInteract(request, env, ctx) {
 
   if (payload.type === "block_actions") {
     const action = payload.actions?.[0] || {};
-    if (String(action.action_id).startsWith("open_")) return new Response("");   // link buttons: Slack opens the URL
+    if (String(action.action_id).startsWith("open_")) return new Response("");
+
+    if (String(action.action_id).startsWith("dr_")) return handleDraftAction(env, ctx, coachDeps(), payload, action, userId);
 
     if (!isApprover(env, userId)) {
       ctx.waitUntil(ephemeral(payload.response_url, `You are not on the approver list for outbound replies. Your Slack member ID is \`${userId}\`: add it to SLACK_APPROVERS in wrangler.jsonc (comma-separated) and deploy.`));
@@ -952,7 +895,6 @@ async function handleSlackInteract(request, env, ctx) {
       return new Response("");
     }
 
-    // Approve runs in the background, so it can wait a few seconds for a draft that is still being saved.
     if (action.action_id === "approve") {
       ctx.waitUntil((async () => {
         const rec = await waitForDraft(env, emailId, 10000);
@@ -962,7 +904,6 @@ async function handleSlackInteract(request, env, ctx) {
       return new Response("");
     }
 
-    // Edit / Reject must open a window within 3 seconds, so only a short wait here.
     const rec = await waitForDraft(env, emailId, 1500);
     if (!rec || rec.status === "processing") {
       ctx.waitUntil(ephemeral(payload.response_url, draftMissingText(rec)));
@@ -971,7 +912,7 @@ async function handleSlackInteract(request, env, ctx) {
 
     switch (action.action_id) {
 
-      case "edit":    // modal must open within 3 seconds of the click, so do it before answering
+      case "edit":
       case "write":
         if (!(await guardPending(rec, payload.response_url))) return new Response("");
         await slackApi(env, "views.open", { trigger_id: payload.trigger_id, view: editModal(rec, action.action_id === "write") });
@@ -993,6 +934,7 @@ async function handleSlackInteract(request, env, ctx) {
   if (payload.type === "view_submission") {
     const view = payload.view || {};
     const emailId = view.private_metadata;
+    if (String(view.callback_id).startsWith("dr_")) return handleDraftView(env, ctx, coachDeps(), payload, userId);
     if (!isApprover(env, userId)) {
       return Response.json({ response_action: "errors", errors: { body: `You are not on the approver list (your Slack ID: ${userId}).` } });
     }
@@ -1021,16 +963,15 @@ async function handleSlackInteract(request, env, ctx) {
 }
 
 async function sendReply(env, rec, rawText, userId, responseUrl, edited) {
-  // Last line of defence: no tracking tags on Calendly links in anything we send,
-  // including text a person typed or pasted in the Edit / Write reply box.
+
   const text = cleanCalendlyLinks(rawText);
-  // Re-read and lock to stop double sends (two clicks, two people).
+
   const current = await loadDraft(env, rec.email_id);
   if (current && current.status === "pending" && Date.now() - current.created_at > DRAFT_EXPIRY_MS) {
     if (responseUrl) await ephemeral(responseUrl, "This draft is older than 48 hours. Reply from Unibox instead.");
     return;
   }
-  // Atomic lock: only one click can move the draft from "pending" to "sending".
+
   const lock = await swapDraft(env, rec.email_id, "pending", (r) => ({ ...r, status: "sending", acted_by: userId, acted_at: Date.now() }));
   if (!lock.ok) {
     const cur = lock.current;
@@ -1042,7 +983,6 @@ async function sendReply(env, rec, rawText, userId, responseUrl, edited) {
   }
   const fresh = lock.current;
 
-  // Before sending: did someone already answer this lead in Unibox (or another card)?
   const check = await checkThread(env, fresh);
   if (check.answered) {
     const a = check.answered;
@@ -1090,16 +1030,13 @@ async function sendReply(env, rec, rawText, userId, responseUrl, edited) {
   fresh.sent_text = text;
   fresh.sent_at = Date.now();
   await saveDraft(env, fresh);
+  await markSent(env, "email", fresh.lead_email);
   await updateCard(env, fresh, `Sent${edited ? " (edited)" : ""} by <@${userId}> ${slackTime(fresh.sent_at)}`);
   if (edited && text.trim() !== (fresh.draft || "").trim()) await logEdit(env, fresh, text, userId, null);
-  // Lead goes quiet now? The follow-up sequence takes over (stops by itself when they reply).
+
   await startSequence(env, fuDeps(), fresh, fresh.sent_at, "sent");
 }
 
-// Looks at the whole email thread in Instantly. Returns:
-//   answered: a reply sent by us (Unibox, another card, a teammate) after the lead's message
-//   leadRepliedAgain: the lead wrote again after this message
-//   error: the check could not run (the send then goes ahead, so a glitch never blocks the team)
 async function checkThread(env, rec) {
   try {
     const headers = { Authorization: `Bearer ${env.INSTANTLY_API_KEY}` };
@@ -1132,7 +1069,6 @@ async function checkThread(env, rec) {
   }
 }
 
-// Private note to whoever clicked: ephemeral for buttons, a thread reply for the Edit/Write box.
 async function tellUser(env, rec, responseUrl, userId, text) {
   if (responseUrl) return ephemeral(responseUrl, text).catch(() => {});
   if (rec.channel) {
@@ -1153,9 +1089,8 @@ async function guardPending(rec, responseUrl) {
   return false;
 }
 
-// Tuning loop: every edit or rejection lands in #outbound-edits.
 async function logEdit(env, rec, finalText, userId, reason) {
-  // Self-learning: keep the before/after (or the rejection reason) for the weekly style review.
+
   await recordFeedback(env, { kind: finalText ? "edit" : "reject", channel: "email", rec, finalText, reason, userId });
   if (!env.SLACK_EDITS_CHANNEL) return;
   const blocks = [
@@ -1167,10 +1102,6 @@ async function logEdit(env, rec, finalText, userId, reason) {
   if (reason) blocks.push(section(`*Reason:* ${esc(reason)}`));
   await slackPost(env, env.SLACK_EDITS_CHANNEL, { text: "Draft edit log", blocks });
 }
-
-/* =========================================================================
- * SLACK UI
- * ========================================================================= */
 
 function cardBlocks(rec, doneLine) {
   const header = `*${esc(rec.lead_name)}* <mailto:${rec.lead_email}|${esc(rec.lead_email)}>\n` +
@@ -1299,12 +1230,10 @@ const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").
 const quote = (s) => esc(String(s || "").slice(0, 2500)).split("\n").map((l) => `>${l}`).join("\n");
 const slackTime = (ms) => `<!date^${Math.floor(ms / 1000)}^{date_short_pretty} {time}|${new Date(ms).toISOString()}>`;
 
-// Everything calendly.js needs from this file.
 function calDeps() {
   return { ...fuDeps(), stopSequenceFor, sequenceInfo, closeReplyCardsFor };
 }
 
-// Closes every reply card still waiting for a click for this lead (e.g. they booked a call). Returns how many.
 async function closeReplyCardsFor(env, leadEmail, line) {
   const email = String(leadEmail || "").toLowerCase();
   const list = await env.HANDOFF_KV.list({ prefix: "pend:" });
@@ -1321,14 +1250,26 @@ async function closeReplyCardsFor(env, leadEmail, line) {
   return n;
 }
 
-// Everything followups.js needs from this file.
 function fuDeps() {
   return {
     ...liDeps(), buildSystemPrompt, brandByKey, senderFirstName, lintDraft, textToHtml, textWithLinks, permalink,
   };
 }
 
-// Everything linkedin.js needs from this file (it shares the draft store, Slack helpers and research).
+function coachDeps() {
+  return { ...liDeps(), isApprover };
+}
+
+async function handleSlackCommand(request, env, ctx) {
+  const raw = await request.text();
+  if (!(await verifySlack(request, raw, env.SLACK_SIGNING_SECRET))) return new Response("bad signature", { status: 401 });
+  const form = new URLSearchParams(raw);
+  const command = form.get("command") || "";
+  if (command === "/coach") return handleCoachCommand(env, ctx, coachDeps(), form, form.get("user_id") || "");
+  if (command === "/draft") return handleDraftCommand(env, ctx, coachDeps(), form, form.get("user_id") || "");
+  return Response.json({ response_type: "ephemeral", text: `Unknown command ${command}` });
+}
+
 function liDeps() {
   return {
     slackPost, slackApi, ephemeral, section, esc, quote, slackTime,
@@ -1337,10 +1278,6 @@ function liDeps() {
     recordFeedback, learnedRulesText,
   };
 }
-
-/* =========================================================================
- * HELPERS: Slack API, signature, KV, misc
- * ========================================================================= */
 
 async function slackApi(env, method, body) {
   const res = await fetch(`${SLACK_API}/${method}`, {
@@ -1390,11 +1327,6 @@ function isApprover(env, userId) {
   return list.length > 0 && list.includes(userId);
 }
 
-/* Draft storage.
- * New drafts live in the DraftStore Durable Object (binding DRAFTS): one strongly consistent copy,
- * so a card's buttons see the draft the moment it is posted. KV is only read as a fallback for
- * drafts saved before this change, and is used for everything if the DRAFTS binding is missing.
- * loadDraft returns the stored record as is, including { status: "processing" } while drafting. */
 const draftStub = (env, emailId) => env.DRAFTS ? env.DRAFTS.get(env.DRAFTS.idFromName(String(emailId))) : null;
 
 async function kvDraft(env, emailId) {
@@ -1420,7 +1352,6 @@ async function saveDraft(env, rec) {
   await logDraft(env, rec);
 }
 
-// List of cards still waiting for a click (pend:<email_id>), used by the "answered in Unibox" sweep.
 async function indexPending(env, rec) {
   if (!rec?.email_id || rec.status === "processing" || rec.kind === "linkedin" || rec.kind === "followup") return;
   const key = `pend:${rec.email_id}`;
@@ -1441,9 +1372,8 @@ async function deleteDraft(env, emailId) {
   await env.HANDOFF_KV.delete(`draft:${emailId}`).catch(() => {});
 }
 
-// One webhook = one card: true only for the first caller.
 async function claimDraft(env, emailId) {
-  if (await kvDraft(env, emailId)) return false;   // already handled before the move to DRAFTS
+  if (await kvDraft(env, emailId)) return false;
   const stub = draftStub(env, emailId);
   const rec = { email_id: emailId, status: "processing", created_at: Date.now() };
   if (stub) return stub.claim(rec);
@@ -1451,12 +1381,11 @@ async function claimDraft(env, emailId) {
   return true;
 }
 
-// Change a draft only if its status is still `from` (a lock). Returns { ok, current }.
 async function swapDraft(env, emailId, from, change) {
   const stub = draftStub(env, emailId);
   if (stub) {
     let cur = await stub.read();
-    if (!cur) {   // older draft still in KV: move it into the store first
+    if (!cur) {
       cur = await kvDraft(env, emailId);
       if (!cur) return { ok: false, current: null };
       await stub.claim(cur);
@@ -1473,12 +1402,8 @@ async function swapDraft(env, emailId, from, change) {
   return { ok: true, current: next };
 }
 
-/* "Answered in Unibox" sweep (Feature 2, without a click).
- * Every 15 minutes: for each card still pending, look at the Instantly thread. If someone already
- * replied (Unibox, a teammate, a scheduled reply), close the card so nobody sends a second answer.
- * Read-only on Instantly. */
-const SWEEP_MAX = 40;              // cards checked per run (each check = 2 Instantly calls)
-const SWEEP_MIN_AGE_MS = 3 * 60e3; // leave brand-new cards alone for a few minutes
+const SWEEP_MAX = 40;
+const SWEEP_MIN_AGE_MS = 3 * 60e3;
 
 async function sweepAnswered(env, opts = {}) {
   if (opts.backfill) await backfillPending(env);
@@ -1498,7 +1423,7 @@ async function sweepAnswered(env, opts = {}) {
     if (!check.answered) continue;
     const a = check.answered;
     const lock = await swapDraft(env, emailId, "pending", (r) => ({ ...r, status: "answered_elsewhere", answered_elsewhere: a, acted_at: Date.now() }));
-    if (!lock.ok) continue;   // someone clicked in the meantime
+    if (!lock.ok) continue;
     const line = `Closed: ${esc(a.from || "someone on the team")} ${a.scheduled ? "has a reply scheduled for" : "already replied outside Slack"} ${a.at ? slackTime(a.at) : ""}` +
       `${a.preview ? `: "${esc(a.preview)}"` : ""}. Nothing was sent from this card.`;
     if (!opts.dry) {
@@ -1510,7 +1435,6 @@ async function sweepAnswered(env, opts = {}) {
   return out;
 }
 
-// Cards saved before the pending list existed: add the ones that are still pending.
 async function backfillPending(env) {
   let cursor;
   do {
@@ -1524,7 +1448,6 @@ async function backfillPending(env) {
   } while (cursor);
 }
 
-// Weekly report on demand: /report/weekly?key=RUN_SECRET&dry=1 (JSON only) · &days=14
 async function handleReportRun(env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   try {
@@ -1546,7 +1469,6 @@ async function handleSweepRun(env, url) {
   }
 }
 
-// Waits up to `ms` while the draft is still being prepared (card posted a moment ago).
 async function waitForDraft(env, emailId, ms) {
   const end = Date.now() + ms;
   let rec = await loadDraft(env, emailId);
@@ -1562,20 +1484,18 @@ function draftMissingText(rec) {
   return "This draft was not found (older than 7 days, or from before the move to the new worker). Reply from Unibox, or press Retry draft if there is a failed card for it.";
 }
 
-// Email HTML: every URL becomes a link, and each podcast name becomes a link to its Apple / Spotify page.
-// Names are matched in whatever text is sent, so this also works after someone edits the draft.
 function textToHtml(text, podcasts = []) {
   const shows = (podcasts || []).filter((p) => p?.url && p?.name);
   return String(text).replace(/\r/g, "").split("\n").map((l) => {
     if (!l.trim()) return "<div><br /></div>";
     let h = esc(l);
     const marks = [];
-    // [anchor text](https://...) -> clean link
+
     h = h.replace(/\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, (_, label, u) => {
       marks.push(`<a href="${u}">${label}</a>`);
       return `\u0000${marks.length - 1}\u0000`;
     });
-    // a bare booking link still gets clean anchor text
+
     h = h.replace(/https?:\/\/(?:www\.)?calendly\.com\/[^\s<>"'\u0000]+/g, (u) => {
       marks.push(`<a href="${u}">book a time here</a>`);
       return `\u0000${marks.length - 1}\u0000`;
@@ -1593,7 +1513,6 @@ function textToHtml(text, podcasts = []) {
   }).join("");
 }
 
-// Plain-text version of the email: "anchor (url)" for markdown links, listen link after each podcast name.
 function textWithLinks(text, podcasts = []) {
   let t = String(text).replace(/\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, "$1 ($2)");
   for (const p of (podcasts || [])) {
@@ -1604,9 +1523,8 @@ function textWithLinks(text, podcasts = []) {
   return t;
 }
 
-// Slack card: show podcast names in the draft as clickable links, same as the email will.
 function slackLinkShows(quoted, podcasts = []) {
-  // markdown links in the draft show as clickable anchor text on the card too
+
   let q = quoted.replace(/\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>");
   for (const p of (podcasts || [])) {
     if (!p?.url || !p?.name) continue;

@@ -1,22 +1,10 @@
-// LinkedIn replies (Aimfox) -> Claude draft in LinkedIn chat style -> Slack card -> Approve sends it
-// in the same LinkedIn conversation through the Aimfox API. Nothing is sent without a click.
-//
-// Flow
-//   Aimfox webhook "New Reply"  ->  POST /aimfox/webhook?key=AIMFOX_WEBHOOK_SECRET
-//   -> raw payload kept 7 days (GET /aimfox/last?key=RUN_SECRET shows the latest ones)
-//   -> queue -> research (website + public LinkedIn) -> Claude (LinkedIn style) -> card in SLACK_LINKEDIN_CHANNEL
-//   -> Approve: re-reads the conversation (not sent if someone already answered) -> Aimfox send message
-//
-// Aimfox does not publish its webhook payload format, so the reader below looks for the fields under
-// several common names and, failing that, searches the whole payload. If a reply can't be matched to a
-// conversation, the card still appears (with "Open in Aimfox"), just without the Approve button.
+import { linkedinGreet, greetingLine, applyGreeting, humanIssues, markSent } from "./greeting.js";
+import { cleanStyle } from "./followups.js";
 
 const AIMFOX_V2 = "https://api.aimfox.com/api/v2";
 const RAW_TTL_SECONDS = 7 * 24 * 3600;
-const LI_EXPIRY_MS = 72 * 3600 * 1000;   // LinkedIn Approve works for 72h
+const LI_EXPIRY_MS = 72 * 3600 * 1000;
 const CLAUDE_URL = "https://api.anthropic.com/v1/messages";
-
-/* ---------- reading the Aimfox payload ---------- */
 
 const str = (v) => (v === undefined || v === null ? "" : typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
 
@@ -30,7 +18,7 @@ function first(obj, paths) {
   }
   return "";
 }
-// Depth-first search for the first value whose key matches `keyRe` (and optionally value `valRe`).
+
 function deepFind(obj, keyRe, valRe, depth = 0) {
   if (!obj || typeof obj !== "object" || depth > 6) return "";
   for (const [k, v] of Object.entries(obj)) {
@@ -57,13 +45,6 @@ export function profileUrl(raw) {
   return m ? `https://www.linkedin.com/in/${m[1].toLowerCase()}` : "";
 }
 
-// Aimfox's real webhook shape (per its event reference):
-//   { id, event_type: "campaign_reply" | "new_reply" | "reply" | "inmail_reply" | ..., workspace: {...}, timestamp,
-//     event: { ... } }
-//   campaign_reply / new_reply: event.conversation_urn, event.message_urn, event.body, event.sender (the lead),
-//                               event.recipient (our LinkedIn account), event.campaign (campaign_reply only)
-//   reply / inmail_reply:       event.message (string), event.target (the lead), event.account (ours), event.campaign
-//   inbox_event:                event.type "sent" | "received"
 function parseAimfoxNative(p) {
   const e = p.event;
   const type = str(p.event_type);
@@ -140,8 +121,6 @@ export function parseAimfoxEvent(payload) {
   };
 }
 
-// Anything that is clearly not an incoming message (our own sends, connection events, views...) is skipped.
-// Every other event with message text counts as a reply, whatever Aimfox calls it.
 const NOT_A_REPLY = /sent|outgoing|outbound|connect|invit|accept|view|endorse|follow|campaign_(start|finish|complete)|withdraw/i;
 function skipReason(ev) {
   if (ev.type && NOT_A_REPLY.test(ev.type) && !/repl|received/i.test(ev.type)) return `event type "${ev.type}" is not a reply`;
@@ -149,8 +128,6 @@ function skipReason(ev) {
   if (!ev.text) return "no message text found in the payload";
   return "";
 }
-
-/* ---------- Aimfox API ---------- */
 
 async function aimfox(env, method, path, body) {
   const res = await fetch(`${AIMFOX_V2}${path}`, {
@@ -164,7 +141,6 @@ async function aimfox(env, method, path, body) {
   return { ok: res.ok, status: res.status, data, text: text.slice(0, 300) };
 }
 
-// Messages of a conversation, oldest first: [{ text, from_us, at }]
 export function readMessages(data, accountId) {
   const pools = [data?.messages, data?.data?.messages, data?.conversation?.messages, data?.data?.conversation?.messages, data?.items, data?.data?.items, Array.isArray(data?.data) ? data.data : null, Array.isArray(data) ? data : null];
   const list = pools.find((x) => Array.isArray(x)) || [];
@@ -186,7 +162,6 @@ async function fetchConversation(env, ev) {
   return { messages: readMessages(r.data, ev.account_id) };
 }
 
-// Sends the message. Tries {message}, and {text} only if Aimfox rejected the body (4xx = nothing was sent).
 async function sendMessage(env, rec, text) {
   const path = `/accounts/${encodeURIComponent(rec.account_id)}/conversations/${encodeURIComponent(rec.conversation_urn)}`;
   let r = await aimfox(env, "POST", path, { message: text });
@@ -194,16 +169,13 @@ async function sendMessage(env, rec, text) {
   return r;
 }
 
-/* ---------- drafting ---------- */
-
-// LinkedIn has no formatting: no blank lines, no markdown links, no sign-off.
 export function linkedinText(t, signer) {
   let s = String(t || "").replace(/\r/g, "");
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (m, label, url) => url);
   s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
   s = s.split("\n").map((l) => l.trim()).filter(Boolean).join("\n");
   if (signer) s = s.replace(new RegExp(`\\n\\s*-?\\s*${signer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i"), "");
-  // Email habit: a lone first name on the last line ("cara", "- Joan"). LinkedIn messages have no sign-off.
+
   const lines = s.split("\n");
   const last = (lines[lines.length - 1] || "").trim();
   if (lines.length > 1 && /^-?\s*[A-Za-z]{2,15}$/.test(last) && !/^-?\s*(thanks|thank|cheers|best|yes|yeah|sure|nice|cool|great|awesome|ok|okay)$/i.test(last)) lines.pop();
@@ -214,7 +186,7 @@ function transcript(messages, name) {
   return messages.slice(-12).map((m) => `${m.from_us ? "US" : (name || "THEM")}: ${m.text}`).join("\n");
 }
 
-async function draftLinkedin(env, deps, ev, history, research) {
+async function draftLinkedin(env, deps, ev, history, research, greet = null) {
   const brand = deps.brandFor(env, { campaign_id: ev.campaign_id, campaign_name: ev.campaign_name });
   const calendly = deps.calendlyFor(env, { campaign_id: ev.campaign_id, campaign_name: ev.campaign_name });
   const user = `Draft a LinkedIn reply.
@@ -230,7 +202,7 @@ THEIR LATEST MESSAGE:
 ${ev.text}
 
 CONVERSATION SO FAR (oldest first):
-${history.length ? transcript(history, ev.first_name) : "(not available, only the latest message)"}${deps.researchText(research)}`;
+${history.length ? transcript(history, ev.first_name) : "(not available, only the latest message)"}${deps.researchText(research)}${greet ? greetingLine(greet, ev.first_name) : ""}`;
 
   const learned = deps.learnedRulesText ? await deps.learnedRulesText(env, { channel: "linkedin", brand: brand.key }) : "";
   const body = JSON.stringify({
@@ -266,6 +238,8 @@ ${history.length ? transcript(history, ev.first_name) : "(not available, only th
     note: String(obj.note_for_human || ""),
     draft: linkedinText(deps.cleanCalendlyLinks(obj.draft || ""), ""),
   };
+  if (out.draft) out.draft = cleanStyle(out.draft);
+  if (out.draft && greet) out.draft = applyGreeting(out.draft, greet, ev.first_name, "linkedin");
   if (out.action === "DRAFT" && (!out.draft || out.confidence === "low")) {
     out.action = "ESCALATE";
     out.escalation_reason = out.escalation_reason || (out.draft ? "Low confidence" : "Empty draft");
@@ -274,17 +248,15 @@ ${history.length ? transcript(history, ev.first_name) : "(not available, only th
   return out;
 }
 
-/* ---------- webhook + queue job ---------- */
-
 export async function handleAimfoxWebhook(request, env, ctx, url, deps) {
   const now = Date.now();
-  // The secret can come as ?key=, an x-webhook-secret header, "Bearer <secret>", or Basic auth (any username, password = secret).
+
   const authz = request.headers.get("authorization") || "";
   let basicPass = "";
-  if (/^Basic\s+/i.test(authz)) { try { basicPass = atob(authz.replace(/^Basic\s+/i, "")).split(":").slice(1).join(":"); } catch { /* bad header */ } }
+  if (/^Basic\s+/i.test(authz)) { try { basicPass = atob(authz.replace(/^Basic\s+/i, "")).split(":").slice(1).join(":"); } catch {  } }
   const key = url.searchParams.get("key") || request.headers.get("x-webhook-secret") || basicPass || authz.replace(/^Bearer\s+/i, "");
   if (!env.AIMFOX_WEBHOOK_SECRET || key !== env.AIMFOX_WEBHOOK_SECRET) {
-    // Remember wrong-key calls so /aimfox/last can show them (a wrong ?key= in Aimfox is the usual cause of "nothing in Slack").
+
     ctx.waitUntil(env.HANDOFF_KV.put(`afbad:${now}`, "1", { expirationTtl: RAW_TTL_SECONDS,
       metadata: { why: env.AIMFOX_WEBHOOK_SECRET ? (key ? "wrong key" : "no key in URL") : "AIMFOX_WEBHOOK_SECRET not set on the worker" } }).catch(() => {}));
     return new Response("unauthorized", { status: 401 });
@@ -308,16 +280,14 @@ export async function handleAimfoxWebhook(request, env, ctx, url, deps) {
       result = "accepted";
     }
   }
-  // Keep the raw event + what we did with it for 7 days (GET /aimfox/last).
+
   ctx.waitUntil(env.HANDOFF_KV.put(`afraw:${now}`, raw.slice(0, 20000), { expirationTtl: RAW_TTL_SECONDS, metadata: { r: result } }).catch(() => {}));
   return new Response(result === "accepted" ? "accepted" : `ignored: ${result}`);
 }
 
-// campaign_reply / new_reply events don't name our Aimfox account id directly; match the recipient profile
-// against GET /accounts (cached 6h) so Approve can send in the right conversation.
 async function resolveAccount(env, ev) {
   let accounts = null;
-  try { accounts = JSON.parse(await env.HANDOFF_KV.get("af:accounts") || "null"); } catch { /* refetch */ }
+  try { accounts = JSON.parse(await env.HANDOFF_KV.get("af:accounts") || "null"); } catch {  }
   if (!accounts) {
     const r = await aimfox(env, "GET", "/accounts");
     const list = r.ok ? (Array.isArray(r.data) ? r.data : r.data?.accounts || r.data?.data || r.data?.items || []) : [];
@@ -340,7 +310,8 @@ export async function runLinkedin(env, deps, id, payload) {
         ? deps.researchLead(env, { firstName: ev.first_name, lastName: ev.last_name, companyName: ev.company, headline: ev.headline, location: ev.location, linkedIn: ev.profile_url, lead_email: "" }, ev.text).catch((e) => ({ error: e.message }))
         : Promise.resolve(null),
     ]);
-    const ai = await draftLinkedin(env, deps, ev, conv.messages, research);
+    const greet = await linkedinGreet(env, ev, conv.messages).catch(() => ({ greet: true, why: "first reply to them" }));
+    const ai = await draftLinkedin(env, deps, ev, conv.messages, research, greet);
     const rec = {
       kind: "linkedin",
       email_id: id,
@@ -362,7 +333,7 @@ export async function runLinkedin(env, deps, id, payload) {
       escalation_reason: ai.escalation_reason,
       note: ai.note,
       draft: ai.draft,
-      warnings: [ai.warning, conv.error && `conversation not loaded: ${conv.error}`, (!ev.account_id || !ev.conversation_urn) && "can't send from Slack: the Aimfox event had no conversation, reply in Aimfox"].filter(Boolean),
+      warnings: [ai.warning, ...(ai.action === "DRAFT" ? humanIssues(ai.draft) : []), conv.error && `conversation not loaded: ${conv.error}`, (!ev.account_id || !ev.conversation_urn) && "can't send from Slack: the Aimfox event had no conversation, reply in Aimfox"].filter(Boolean),
       research: research && !research.error ? { firm_summary: research.firm_summary || "", profile_note: research.profile_note || "", pain_points: research.pain_points || [], website: research.website || "" } : null,
       created_at: Date.now(),
     };
@@ -381,8 +352,6 @@ export async function runLinkedin(env, deps, id, payload) {
     }).catch(() => {});
   }
 }
-
-/* ---------- Slack card ---------- */
 
 function linkedinCard(rec, deps, doneLine) {
   const { section, esc, quote } = deps;
@@ -444,8 +413,6 @@ function liModal(rec, kind) {
     ],
   };
 }
-
-/* ---------- buttons ---------- */
 
 export async function handleLinkedinAction(env, ctx, deps, payload, action, userId) {
   const id = action.value;
@@ -526,7 +493,6 @@ async function sendLinkedin(env, deps, rec, rawText, userId, responseUrl, edited
   }
   const fresh = lock.current;
 
-  // Did someone already answer in Aimfox / LinkedIn after their message?
   const conv = await fetchConversation(env, fresh);
   if (!conv.error) {
     const after = fresh.reply_at || fresh.created_at - 5 * 60e3;
@@ -554,6 +520,7 @@ async function sendLinkedin(env, deps, rec, rawText, userId, responseUrl, edited
   fresh.sent_text = text;
   fresh.sent_at = Date.now();
   await deps.saveDraft(env, fresh);
+  await markSent(env, "li", fresh.conversation_urn);
   await updateLinkedinCard(env, deps, fresh, `Sent on LinkedIn${fresh.edited ? " (edited)" : ""} by <@${userId}> ${deps.slackTime(fresh.sent_at)}`);
   if (fresh.edited && env.SLACK_EDITS_CHANNEL) {
     await deps.slackPost(env, env.SLACK_EDITS_CHANNEL, {
@@ -563,9 +530,6 @@ async function sendLinkedin(env, deps, rec, rawText, userId, responseUrl, edited
   }
 }
 
-/* ---------- debugging: latest raw Aimfox events ---------- */
-
-// GET /aimfox/last?key=RUN_SECRET[&n=5]  -> health check + the latest events and what happened to each.
 export async function handleAimfoxLast(env, url) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   const [list, bad] = await Promise.all([env.HANDOFF_KV.list({ prefix: "afraw:" }), env.HANDOFF_KV.list({ prefix: "afbad:" })]);
@@ -574,7 +538,7 @@ export async function handleAimfoxLast(env, url) {
   for (const k of keys) {
     const raw = await env.HANDOFF_KV.get(k.name);
     let payload = raw;
-    try { payload = JSON.parse(raw); } catch { /* keep text */ }
+    try { payload = JSON.parse(raw); } catch {  }
     events.push({ received: new Date(Number(k.name.slice(6))).toISOString(), result: k.metadata?.r || "(older event, no result saved)",
       parsed: parseAimfoxEvent(payload), payload });
   }
@@ -588,8 +552,6 @@ export async function handleAimfoxLast(env, url) {
   return Response.json({ diagnosis, slack_channel: env.SLACK_LINKEDIN_CHANNEL || env.SLACK_REPLIES_CHANNEL || "(none set)", rejected_calls: rejected, events });
 }
 
-// GET /aimfox/replay?key=RUN_SECRET[&n=1]  -> re-runs the n-th latest stored event (1 = newest), skipping the
-// reply filter and duplicate check, so a missed reply still gets its Slack card. Nothing is sent to the lead.
 export async function handleAimfoxReplay(env, url, deps) {
   if (url.searchParams.get("key") !== env.RUN_SECRET) return new Response("unauthorized", { status: 401 });
   const list = await env.HANDOFF_KV.list({ prefix: "afraw:" });
@@ -606,7 +568,6 @@ export async function handleAimfoxReplay(env, url, deps) {
   return Response.json({ ok: true, posted_to: env.SLACK_LINKEDIN_CHANNEL || env.SLACK_REPLIES_CHANNEL, parsed: ev });
 }
 
-// The JSON object inside a model answer (tolerates ```json fences or a sentence around it).
 function parseJsonAnswer(text) {
   const t = String(text || "").replace(/```(?:json)?/gi, "");
   const start = t.indexOf("{"), end = t.lastIndexOf("}");

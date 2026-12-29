@@ -3,104 +3,71 @@
   "name": "tpx-handoff",
   "main": "src/index.js",
 
-  // Aman's Cloudflare account (Workers Paid)
   "account_id": "d8878d369e989c7c97a068bf93cf2ba2",
   "compatibility_date": "2026-10-06",
 
-  // Run the worker near the US APIs it calls (Anthropic, Instantly, Slack) instead of
-  // the edge location closest to the sender. Avoids Claude "403 Request not allowed" region blocks.
   "placement": {
     "mode": "smart"
   },
 
-  // Daily at 05:00 UTC = 10:00 AM PKT (LinkedIn handoff)
   "triggers": {
-    // 05:00 UTC LinkedIn handoff | every 15 min PodPitch host replies + answered-in-Unibox check
-    // 12:30 UTC PodPitch new-matches digest | Monday 04:12 UTC (9:12 AM PKT) weekly report
-    // 13:07 UTC (6:07 PM PKT) daily follow-up batch (weekends skipped in code)
-    "crons": ["0 5 * * *", "*/15 * * * *", "30 12 * * *", "12 4 * * 1", "7 13 * * *"]
+    "crons": ["0 5 * * *", "*/15 * * * *", "30 12 * * *", "12 4 * * 1", "7 13 * * *", "7 4 * * *"]
   },
 
   "vars": {
-    // LinkedIn handoff: Instantly campaign -> Aimfox campaign ID.
-    // Keys are words from the Instantly campaign NAME (or an exact campaign ID). Name keys keep working when a
-    // campaign is re-created with a new ID: "Finance Campaign" matches "Finance Campaign 11/19/26" and later ones.
-    // Warm Lead Campaign -> Aimfox Instantly Warm Lead | Finance Campaign ... -> Aimfox ASIE Finance Campaign
     "CAMPAIGN_MAP": "{\"Warm Lead\":\"6f22e51e-1a4f-43f5-b736-5e726969d6dc\",\"Finance Campaign\":\"cd653611-6dba-4dee-88bd-e5ad932c2a23\"}",
 
-    // Reply drafting
-    // claude-sonnet-4-5 was retired by Anthropic on 2026-11-30. Check
-    // https://platform.claude.com/docs/en/about-claude/model-deprecations before changing models.
     "CLAUDE_MODEL": "claude-sonnet-5-5",
 
-    // One booking link for every campaign
     "CALENDLY_URL": "https://calendly.com/contact-aisearchengineers/strategy-in",
-    // Per-campaign booking links: campaign ID, or a word in the campaign name -> link
-    // Which company the replies write as, by words in the campaign NAME (first match wins, so CRD comes first).
-    // "asie" = AI Search Engineers, "tpx" = Trustpoint Xposure (also every campaign that matches nothing).
     "BRAND_MAP": "{\"CRD\":\"tpx\",\"Finance\":\"asie\",\"Law\":\"asie\",\"AI Search Engineers\":\"asie\",\"ASIE\":\"asie\"}",
-    // Booking link exception: the Ecommerce CRD campaign keeps its Credancy link (Aman, Nov 17).
-    // It still writes as TPX. Every other campaign uses CALENDLY_URL (ASIE strategy link).
     "CALENDLY_MAP": "{\"ee4f6cbe-c6f8-49e9-8447-6d282e146d4c\":\"https://calendly.com/credancy/15min\",\"CRD\":\"https://calendly.com/credancy/15min\"}",
 
-    // Slack channels
     "SLACK_REPLIES_CHANNEL": "C0C8XAANVME",
     "SLACK_ESCALATIONS_CHANNEL": "C0CA0QE5VGQ",
     "SLACK_EDITS_CHANNEL": "C0C9A478N2G",
     "SLACK_AIMFOX_CHANNEL": "C0CCL7LCSCS",
-    // LinkedIn reply cards (#tpx-linkedin-replies). Empty = the replies channel.
     "SLACK_LINKEDIN_CHANNEL": "C0CGB246GMS",
-    // Calendly bookings (calendly.js) -> #bookings. Tokens are secrets: CALENDLY_TOKEN_ASIE, CALENDLY_TOKEN_TPX.
-    // Register the webhooks once with /calendly/setup?key=RUN_SECRET (private channel: /invite @TPX Outbound Bot).
     "SLACK_BOOKINGS_CHANNEL": "C0CNTNUB68J",
-    // Follow-ups (followups.js): 4 steps, one per business day, cards in #tpx-followups for approval.
-    // FOLLOWUP_CHANNEL empty = the replies channel. A private channel needs /invite @TPX Outbound Bot.
     "FOLLOWUP_ENABLED": "true",
-    "FOLLOWUP_STEPS": "4",
-    "FOLLOWUP_GAP_HOURS": "24",
+    "FOLLOWUP_STEPS": "2",
+    "FOLLOWUP_GAPS_HOURS": "24,48",
+    "FOLLOWUP_INTEREST": "1,51",
+    "FOLLOWUP_INCLUDE_UNLABELED": "true",
+    "FOLLOWUP_LOOKBACK_DAYS": "14",
+    "FOLLOWUP_EXTRA_ACCOUNTS": "",
+    "FOLLOWUP_EXCLUDE_ACCOUNTS": "",
     "FOLLOWUP_SKIP_WEEKENDS": "true",
     "FOLLOWUP_CHANNEL": "C0CJFFRQJ6P",
-    // Self-learning loop (learning.js): edits are saved; every Monday Claude proposes style rules in
-    // #outbound-edits for approval. MIN_EVIDENCE = how many similar edits before a rule is proposed,
-    // MIN_EDITS = fewest edits in a week before a review runs at all.
     "LEARNING_ENABLED": "true",
     "LEARNING_MIN_EVIDENCE": "3",
     "LEARNING_MIN_EDITS": "5",
-    // Weekly report format: "link" = short Slack message + "Open full report" button to a web page
-    // (charts, tables; link works for 6 months). "slack" = the whole report inside Slack as before.
+    "LEARNING_MAX_RULES": "30",
     "REPORT_FORMAT": "link",
-    // Weekly report channel (Monday). Empty = the replies channel. A private channel needs the bot
-    // invited (/invite @TPX Outbound Bot), otherwise Slack answers channel_not_found.
-    "SLACK_REPORT_CHANNEL": "",
+    "SLACK_REPORT_CHANNEL": "C0D09D9KUMN",
+    "DAILY_REPORT_CHANNEL": "C0D09D9KUMN",
+    "GREETING_GAP_HOURS": "0",
+    "FOLLOWUP_GREETING": "false",
 
-    // Approvers: Slack MEMBER IDs (start with U), comma-separated
-    "SLACK_APPROVERS": "U0A0H0SKBSS,U0CHNTZ2KFH",
+    "SLACK_APPROVERS": "U0A0H0SKBSS,U0CHNTZ2KFH,U0BQNGEJYS2",
 
-    // PodPitch MCP (read-only show search for podcast-pitch replies). Key is a secret: PODPITCH_API_KEY
     "PODPITCH_MCP_URL": "https://api.podpitch.com/v1/mcp",
-    // PodPitch wait per request (ms); 15s is safe now that drafts run in the queue
     "PODPITCH_TIMEOUT_MS": "15000",
 
-    // Small fast model that turns the lead's profile into podcast search terms
     "QUERY_MODEL": "claude-haiku-5-5",
 
-    // Lead research before each draft: website + public LinkedIn (via web search) -> up to 2 pain points,
-    // plus an AI visibility check shown to the team only. Needs web search allowed in the Anthropic Console.
-    // "false" switches it off; drafts then use only the reply and the lead fields from Instantly.
     "RESEARCH_ENABLED": "true",
     "INSTANTLY_STATUS_SYNC": "true",
+    "COACH_ENABLED": "true",
+    "COACH_YOUTUBE": "@DanielGShow",
+    "COACH_CHECK_HOURS": "6",
+    "COACH_CHANNEL": "",
 
-    // PodPitch client updates -> #podpitch-clients-updates
     "PODPITCH_UPDATES_CHANNEL": "C0CCH7S9FSL",
-    // Reply labels NOT posted (comma-separated PodPitch label keys)
     "PODPITCH_SKIP_CATEGORIES": "negative_reply,out_of_office,auto_reply,ooo,unsubscribe,bounce",
-    // Messages from these domains are ours, never posted as host replies
     "PODPITCH_OUR_DOMAINS": "trustpointxposure.com"
   },
 
-  // Self-learning feedback loop storage (src/learning.js). Create once:
-  //   npx wrangler d1 create tpx-learning        -> paste the database_id it prints below
-  //   npx wrangler d1 migrations apply tpx-learning --remote
   "d1_databases": [
     {
       "binding": "LEARNING_DB",
@@ -117,22 +84,17 @@
     }
   ],
 
-  // Background queue for reply drafts (Workers Paid): drafting gets minutes instead of ~30 seconds,
-  // so PodPitch can take longer. Create once with:  npx wrangler queues create tpx-replies
   "queues": {
     "producers": [{ "binding": "REPLY_QUEUE", "queue": "tpx-replies" }],
     "consumers": [{ "queue": "tpx-replies", "max_batch_size": 1, "max_batch_timeout": 1, "max_retries": 2 }]
   },
 
-  // PP_AUTH: PodPitch login holder, one refresh at a time (fixes "invalid_grant")
-  // DRAFTS: reply drafts, strongly consistent, so Slack buttons always find a fresh card's draft
   "durable_objects": {
     "bindings": [
       { "name": "PP_AUTH", "class_name": "PodpitchAuth" },
       { "name": "DRAFTS", "class_name": "DraftStore" }
     ]
   },
-  // Never edit or remove a migration that has been deployed; only add new ones at the end.
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["PodpitchAuth"] },
     { "tag": "v2", "new_sqlite_classes": ["DraftStore"] }
